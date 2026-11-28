@@ -86,6 +86,25 @@ pub(crate) fn enqueue_download(
                 });
             }
         }
+        // 同标题的任务已在排队/下载 → 这次入库只是重复（同一作品换个令牌）。
+        // 任务表只存媒体直链，直链令牌每次解析都会变，按 URL 查重查不到，用标题兜一层。
+        if !req.title.trim().is_empty() {
+            let active: bool = lib
+                .conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM download_tasks WHERE state IN ('queued','running') AND title=?1)",
+                    rusqlite::params![req.title.trim()],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap_or(false);
+            if active {
+                return Ok(EnqueueResult {
+                    id: 0,
+                    duplicate: true,
+                    message: format!("同标题任务已在下载队列里：{}", req.title.trim()),
+                });
+            }
+        }
         // 网页元数据先登记：落盘入库后 apply_pending_hooks 会挂上
         // 原链接 / 作者 / 备注 / 标签（解析标签 + 用户标签合并）
         if !req.page_url.trim().is_empty() && !req.title.trim().is_empty() {

@@ -47,12 +47,15 @@ interface Props {
   tags: Tag[];
   /** 设置里的「下载器显示图片预览」，关掉就不加载海报/封面 */
   previews?: boolean;
+  /** 并行下载任务数（1~6，设置即时生效） */
+  parallel?: number;
+  onParallelChange?: (n: number) => void;
   onClose: () => void;
   onImported: () => void;
   notify: (m: string) => void;
 }
 
-export function DownloadPanel({ tags, previews = true, onClose, onImported, notify }: Props) {
+export function DownloadPanel({ tags, previews = true, parallel = 2, onParallelChange, onClose, onImported, notify }: Props) {
   // 草稿从 localStorage 恢复：切到别的界面/关掉面板再回来，链接、标签、解析结果都还在。
   // 只在首次挂载读一次，别每次渲染都摸 localStorage。
   const [draft] = useState(loadDraft);
@@ -265,6 +268,15 @@ export function DownloadPanel({ tags, previews = true, onClose, onImported, noti
                 并行 {runningCount} 条 · {formatBytes(totalSpeed)}/s
               </span>
             ) : null}
+            <span className="muted" style={{ fontSize: 12 }}>并行数</span>
+            <select
+              className="select small-select"
+              value={parallel}
+              title="同时下载的任务数（1~6）"
+              onChange={(e) => onParallelChange?.(Number(e.target.value))}
+            >
+              {[1, 2, 3, 4, 6].map((n) => <option key={n} value={n}>{n}</option>)}
+            </select>
             {pausedCount > 0 ? (
               <span className="pause-chip">{pausedCount} 条暂停</span>
             ) : null}

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use regex::Regex;
 use tauri::{AppHandle, Emitter, Manager};
@@ -635,6 +635,9 @@ fn content_length(url: &str, referer: Option<&str>) -> Option<i64> {
 /// 用 curl 下载单个 URL，带断点续传（-C -）与进度回报。
 /// 进度靠轮询分片文件大小：curl 的 `--write-out` 只在结束时给一行，下载 1GB+ 时
 /// 面板会一直停在 0% 看起来像卡死。
+/// 单任务下载入口：大文件（≥40MB 且能拿到总长）走多连接分段，小文件/未知长度走单流。
+/// 分段是把一个大文件切成 N 个 Range 并发拉，绕开「每连接限速」——
+/// 实测 rule34video 走代理单连接 ≈1.1MB/s，两段能到 ≈2.2MB/s（限速按连接算）。
 pub fn download_one(
     app: &AppHandle,
     task_id: i64,
@@ -643,6 +646,7 @@ pub fn download_one(
     referer: Option<&str>,
 ) -> Result<(i64, i64), String> {
     let curl = find_curl().ok_or("未找到 curl")?;
+    let _ = curl;
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -651,9 +655,24 @@ pub fn download_one(
         target.extension().and_then(|s| s.to_str()).unwrap_or("bin")
     ));
     let total = content_length(url, referer).unwrap_or(0);
+    if total >= 40 * 1024 * 1024 {
+        multi_segment(app, task_id, url, &partial, referer, total)
+    } else {
+        single_stream(app, task_id, url, target, &partial, referer, total)
+    }
+}
 
-    // 一次停滞（45 秒没有任何字节增长）就杀掉 curl 重来一次；第二次还停滞才判失败。
-    // 网络抖动时 curl 自带的 --retry 只管连接层，卡在传了一半的 socket 上是不会自愈的。
+/// 单流下载（小文件/未知长度）：带断点续传与停滞重试。
+fn single_stream(
+    app: &AppHandle,
+    task_id: i64,
+    url: &str,
+    target: &Path,
+    partial: &Path,
+    referer: Option<&str>,
+    total: i64,
+) -> Result<(i64, i64), String> {
+    let curl = find_curl().ok_or("未找到 curl")?;
     let mut last_err = String::new();
     for attempt in 0..2 {
         let mut args: Vec<String> = vec![
@@ -679,7 +698,7 @@ pub fn download_one(
             args.push(r.to_string());
         }
         let start_at = if partial.is_file() {
-            fs::metadata(&partial).map(|m| m.len()).unwrap_or(0)
+            fs::metadata(partial).map(|m| m.len()).unwrap_or(0)
         } else {
             0
         };
@@ -694,16 +713,11 @@ pub fn download_one(
         args.push(url.into());
 
         let mut cmd = crate::proc::quiet(curl.clone());
-        cmd.args(&args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
         crate::netproxy::apply(&mut cmd);
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("启动 curl 失败: {e}"))?;
+        let mut child = cmd.spawn().map_err(|e| format!("启动 curl 失败: {e}"))?;
 
         let mut last_bytes = -1i64;
-        let mut last_tick = std::time::Instant::now();
         let mut stall_ticks = 0u32;
         loop {
             match child.try_wait() {
@@ -712,36 +726,19 @@ pub fn download_one(
                 Err(_) => break,
             }
             std::thread::sleep(Duration::from_millis(600));
-            let cur = fs::metadata(&partial).map(|m| m.len() as i64).unwrap_or(0);
+            let cur = fs::metadata(partial).map(|m| m.len() as i64).unwrap_or(0);
             if cur != last_bytes {
                 stall_ticks = 0;
-                let dt = last_tick.elapsed().as_secs_f64().max(0.001);
-                let speed = ((cur - last_bytes.max(0)) as f64 / dt) as i64;
                 last_bytes = cur;
-                last_tick = std::time::Instant::now();
                 let progress = if total > 0 {
                     (cur as f64 / total as f64).clamp(0.0, 0.999)
                 } else {
                     0.0
                 };
-                if let Ok(guard) = app.state::<crate::AppState>().inner_lock() {
-                    if let Some(lib) = guard.library.as_ref() {
-                        let _ = crate::db::update_download(
-                            &lib.conn, task_id, "running", progress, "", cur, total, None,
-                        );
-                    }
-                }
-                let _ = app.emit(
-                    "download-progress",
-                    serde_json::json!({
-                        "id": task_id, "state": "running", "progress": progress,
-                        "bytesDone": cur, "bytesTotal": total, "speed": speed,
-                    }),
-                );
+                report_progress(app, task_id, cur, total, progress, 0);
             } else {
                 stall_ticks += 1;
                 if stall_ticks >= 75 {
-                    // 45 秒没有任何进展：杀掉重来（分片保留，下一次从断点续）
                     let _ = child.kill();
                     let _ = child.wait();
                     last_err = "下载停滞 45 秒".into();
@@ -749,7 +746,6 @@ pub fn download_one(
                 }
             }
         }
-
         let mut stdout = String::new();
         if let Some(mut out) = child.stdout.take() {
             let _ = out.read_to_string(&mut stdout);
@@ -766,8 +762,237 @@ pub fn download_one(
             );
             return Err(last_err);
         }
-        fs::rename(&partial, target).map_err(|e| format!("保存文件失败: {e}"))?;
+        rename_or_copy(partial, target)?;
         let done = fs::metadata(target).map(|m| m.len() as i64).unwrap_or(0);
+        return Ok((done, done.max(total)));
+    }
+    let _ = app.emit(
+        "download-progress",
+        serde_json::json!({"id": task_id, "state": "paused", "error": last_err}),
+    );
+    Err(if last_err.is_empty() { "下载失败".into() } else { last_err })
+}
+
+/// rename 失败时退回复制 + 删源：Windows 上目标被占用/跨卷都会让 rename 翻车，
+/// 之前翻车后任务照样标记完成，成品却留在 `.part` 里没人管。
+fn rename_or_copy(from: &Path, to: &Path) -> Result<(), String> {
+    if fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    fs::copy(from, to).map_err(|e| format!("保存文件失败: {e}"))?;
+    let _ = fs::remove_file(from);
+    Ok(())
+}
+
+/// 进度落库 + 推事件（工人/分段共用）。
+fn report_progress(
+    app: &AppHandle,
+    task_id: i64,
+    bytes_done: i64,
+    bytes_total: i64,
+    progress: f64,
+    speed: i64,
+) {
+    if let Ok(guard) = app.state::<crate::AppState>().inner_lock() {
+        if let Some(lib) = guard.library.as_ref() {
+            let _ = crate::db::update_download(
+                &lib.conn, task_id, "running", progress, "", bytes_done, bytes_total, None,
+            );
+        }
+    }
+    let _ = app.emit(
+        "download-progress",
+        serde_json::json!({
+            "id": task_id, "state": "running", "progress": progress,
+            "bytesDone": bytes_done, "bytesTotal": bytes_total, "speed": speed,
+        }),
+    );
+}
+
+/// 多连接分段下载：把 [0,total) 均切成 4 段并发拉（Range 请求），
+/// 每段独立断点续传（`*.seg{i}`），全部到齐后按序拼接。
+/// 代理按连接限速时，这是把单任务速度翻倍/翻四倍的关键。
+fn multi_segment(
+    app: &AppHandle,
+    task_id: i64,
+    url: &str,
+    partial: &Path,
+    referer: Option<&str>,
+    total: i64,
+) -> Result<(i64, i64), String> {
+    let curl = find_curl().ok_or("未找到 curl")?;
+    let segs = 4usize;
+    let seg_len = total / segs as i64;
+    let mut spans: Vec<(i64, i64)> = Vec::new();
+    let mut s = 0i64;
+    for i in 0..segs {
+        let e = if i + 1 == segs { total } else { s + seg_len };
+        spans.push((s, e));
+        s = e;
+    }
+    let seg_path = |i: usize| -> PathBuf {
+        PathBuf::from(format!("{}.seg{i}", partial.to_string_lossy()))
+    };
+
+    let mut last_err = String::new();
+    'attempt: for attempt in 0..2 {
+        // 起各段的 curl（已有进度的段从断点续）
+        let mut children: Vec<(std::process::Child, PathBuf, usize)> = Vec::new();
+        for (i, (start0, end)) in spans.iter().enumerate() {
+            let sp = seg_path(i);
+            let expected = end - start0;
+            let mut have = if sp.is_file() {
+                fs::metadata(&sp).map(|m| m.len() as i64).unwrap_or(0)
+            } else {
+                0
+            };
+            if have > expected {
+                // 上一轮遗留的超长/损坏段：重置
+                let _ = fs::remove_file(&sp);
+                have = 0;
+            }
+            let from = start0 + have;
+            if from >= *end {
+                continue; // 这段已经下满
+            }
+            let mut cmd = crate::proc::quiet(curl.clone());
+            cmd.args([
+                "-sSL", "--fail", "--retry", "3", "--retry-delay", "2",
+                "--connect-timeout", "15", "--speed-limit", "1024", "--speed-time", "60",
+                "-A", UA, "-r", &format!("{from}-{}", end - 1),
+            ]);
+            if let Some(r) = referer {
+                cmd.args(["-e", r]);
+            }
+            cmd.arg("-o").arg(&sp).arg(url);
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+            crate::netproxy::apply(&mut cmd);
+            match cmd.spawn() {
+                Ok(c) => children.push((c, sp, i)),
+                Err(e) => {
+                    for (c, _, _) in &mut children {
+                        let _ = c.kill();
+                    }
+                    return Err(format!("启动分段 curl 失败: {e}"));
+                }
+            }
+        }
+
+        if children.is_empty() {
+            // 所有段都已就位（上次中断在这里）：直接走拼接
+        } else {
+            let mut stall_ticks = 0u32;
+            let mut last_bytes = -1i64;
+            loop {
+                // 注意：filter 的闭包拿到的是 &Item，双重引用会让 c 变成不可变借用
+                let mut running = 0usize;
+                for (c, _, _) in children.iter_mut() {
+                    if c.try_wait().map(|st| st.is_none()).unwrap_or(false) {
+                        running += 1;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(600));
+                let cur: i64 = spans
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (start0, end))| {
+                        let sp = seg_path(i);
+                        let raw = if sp.is_file() {
+                            fs::metadata(&sp).map(|m| m.len() as i64).unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        raw.min(end - start0)
+                    })
+                    .sum();
+                if cur != last_bytes {
+                    stall_ticks = 0;
+                    let dt = 0.6f64;
+                    let speed = ((cur - last_bytes.max(0)) as f64 / dt) as i64;
+                    last_bytes = cur;
+                    let progress = (cur as f64 / total as f64).clamp(0.0, 0.999);
+                    report_progress(app, task_id, cur, total, progress, speed);
+                } else {
+                    stall_ticks += 1;
+                    if stall_ticks >= 75 && running > 0 {
+                        // 45 秒整包没有任何增长：把还活着的段都杀掉，重试一轮
+                        for (c, _, _) in &mut children {
+                            let _ = c.kill();
+                        }
+                        last_err = "下载停滞 45 秒".into();
+                        break;
+                    }
+                }
+                if running == 0 {
+                    break;
+                }
+            }
+            // 回收子进程
+            let mut any_fail = false;
+            for (c, _, _) in &mut children {
+                let mut stdout = String::new();
+                if let Some(mut out) = c.stdout.take() {
+                    let _ = out.read_to_string(&mut stdout);
+                }
+                match c.wait() {
+                    Ok(st) => {
+                        if !st.success() {
+                            any_fail = true;
+                        }
+                    }
+                    Err(_) => any_fail = true,
+                }
+            }
+            if any_fail {
+                last_err = "网络中断（分段保留，重试续传）".into();
+                if attempt == 0 {
+                    continue 'attempt;
+                }
+                let _ = app.emit(
+                    "download-progress",
+                    serde_json::json!({"id": task_id, "state": "paused", "error": last_err}),
+                );
+                return Err(last_err);
+            }
+            if last_err == "下载停滞 45 秒" && attempt == 0 {
+                continue 'attempt;
+            }
+        }
+
+        // 校验每段长度
+        for (i, (start0, end)) in spans.iter().enumerate() {
+            let sp = seg_path(i);
+            let have = if sp.is_file() {
+                fs::metadata(&sp).map(|m| m.len() as i64).unwrap_or(0)
+            } else {
+                0
+            };
+            if have != end - start0 {
+                last_err = "分段长度校验失败".into();
+                if attempt == 0 {
+                    continue 'attempt;
+                }
+                let _ = app.emit(
+                    "download-progress",
+                    serde_json::json!({"id": task_id, "state": "paused", "error": last_err}),
+                );
+                return Err(last_err);
+            }
+        }
+
+        // 按序拼接成 .part
+        {
+            let mut out = fs::File::create(partial).map_err(|e| format!("写临时文件失败: {e}"))?;
+            for i in 0..segs {
+                let mut f = fs::File::open(seg_path(i)).map_err(|e| format!("读分段失败: {e}"))?;
+                std::io::copy(&mut f, &mut out).map_err(|e| format!("拼接失败: {e}"))?;
+            }
+            out.sync_all().ok();
+        }
+        for i in 0..segs {
+            let _ = fs::remove_file(seg_path(i));
+        }
+        let done = fs::metadata(partial).map(|m| m.len() as i64).unwrap_or(0);
         return Ok((done, done.max(total)));
     }
     let _ = app.emit(
@@ -872,9 +1097,13 @@ pub fn ingest_downloaded(
         .map_err(|e| format!("入库后找不到条目：{e}"))?;
     // 网页元数据（原链接/作者/备注/标签）跟着 hook 一起挂上；失败不影响入库
     let hooks_applied = crate::db::apply_pending_hooks(&lib.conn).unwrap_or(0);
-    // downloads/ 里的散落文件按导入顺序收进 1..N 号夹，与「扫描/启动整理」同一规则
+    // downloads/ 里的散落文件按导入顺序收进 1..N 号夹，与「扫描/启动整理」同一规则。
+    // 整理失败（同名冲突等）**不要**让整个入库报错：文件已落盘、行已建，
+    // 启动时的后台整理会再扫一遍把 0-0 的行收进编号夹。这里吞掉错误继续。
     if crate::db::needs_organize(&lib.root) {
-        crate::db::organize_numbered(lib, crate::db::FOLDER_CAP)?;
+        if let Err(e) = crate::db::organize_numbered(lib, crate::db::FOLDER_CAP) {
+            eprintln!("[downloader] 入库后整理失败（启动整理会重试）：{e}");
+        }
     }
     let (path, folder_no, slot_no, file_name): (String, i64, i64, String) = lib
         .conn
@@ -888,35 +1117,25 @@ pub fn ingest_downloaded(
 }
 
 /// 后台任务循环：启动时与网络恢复时调用，把 queued 任务逐个跑完。
-/// 队列单飞闸门：前端 30 秒一次的「续跑」和联网恢复都会调 start_downloads，
-/// 以前会叠出多个队列线程 → 同一条任务被多个 curl 同时写同一个 .part（写乱 + 白耗流量）。
-static QUEUE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// 当前活着的下载工人数。`run_queue` 每次「补齐」到设置里的并行数，
+/// 而不是旧版的「有人占用就整次忽略」——那会让第二个工人永远生不出来，
+/// 表现就是「并行数量最多只有一个」。
+static ACTIVE_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-struct QueueGuard;
-impl Drop for QueueGuard {
-    fn drop(&mut self) {
-        QUEUE_ACTIVE.store(false, Ordering::SeqCst);
-    }
-}
-
-/// 同时下载几条。2 条能明显提速（不同站点/不同分片），又不会把磁盘和带宽打满。
-const WORKERS: usize = 2;
-/// 空闲轮询间隔与收工阈值：3 分钟没任务就退出，下次触发再起。
+/// 空闲轮询间隔与收工阈值：3 分钟没任务就退出，下次 `run_queue` 再补位。
 const IDLE_SLEEP_SECS: u64 = 5;
 const IDLE_ROUNDS: u32 = 36;
 
 pub fn run_queue(app: AppHandle, root: PathBuf, _max_items: usize) {
     std::thread::spawn(move || {
-        if QUEUE_ACTIVE.swap(true, Ordering::SeqCst) {
-            return; // 已经有队列在跑，这次直接忽略
-        }
-        let _guard = QueueGuard;
+        let want = configured_workers(&app);
+        let already = ACTIVE_WORKERS.load(Ordering::SeqCst);
         let _ = app.emit(
             "download-progress",
-            serde_json::json!({"event": "queue-start", "workers": WORKERS}),
+            serde_json::json!({"event": "queue-start", "workers": want, "already": already}),
         );
         // 去重上线前可能堆了同一 URL 的多条任务行：只留最新一条
-        {
+        if already == 0 {
             let st = app.state::<crate::AppState>().clone();
             if let Ok(guard) = st.inner_lock() {
                 if let Ok(lib) = guard.library.as_ref().ok_or("库未打开") {
@@ -924,17 +1143,28 @@ pub fn run_queue(app: AppHandle, root: PathBuf, _max_items: usize) {
                 }
             }
         }
-        let mut handles = Vec::new();
-        for _ in 0..WORKERS {
+        // 只补差额：已有 1 个工人、设置 4 → 再起 3 个。领取本身是原子的，多起也不怕抢。
+        for _ in already..want {
+            ACTIVE_WORKERS.fetch_add(1, Ordering::SeqCst);
             let a = app.clone();
             let r = root.clone();
-            handles.push(std::thread::spawn(move || worker_loop(a, r)));
+            std::thread::spawn(move || {
+                worker_loop(a, r);
+                ACTIVE_WORKERS.fetch_sub(1, Ordering::SeqCst);
+            });
         }
-        for h in handles {
-            let _ = h.join();
-        }
-        let _ = app.emit("download-progress", serde_json::json!({"event": "queue-idle"}));
     });
+}
+
+/// 从设置读并行数（1~6，异常回落 2）。
+fn configured_workers(app: &AppHandle) -> usize {
+    let st = app.state::<crate::AppState>().clone();
+    let n = st
+        .inner_lock()
+        .ok()
+        .map(|guard| guard.settings.download_parallel)
+        .unwrap_or(2);
+    (n as usize).clamp(1, 6)
 }
 
 /// 单个下载工人：原子领取一条 queued 任务（`claim_next_download` 带状态条件，

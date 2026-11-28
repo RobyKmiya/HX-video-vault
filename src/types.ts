@@ -158,6 +158,8 @@ export interface Settings {
   accent?: string;
   /** 下载器是否显示图片预览（海报/封面） */
   download_previews?: boolean;
+  /** 下载器并行任务数（1~6，默认 2） */
+  download_parallel?: number;
 }
 
 /** 移动对话框的目标文件夹（库根 + 各 auto 文件夹） */
