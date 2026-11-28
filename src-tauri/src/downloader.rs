@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use regex::Regex;
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -581,7 +583,31 @@ fn percent_decode_str(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-/// 用 curl 下载单个 URL，带断点续传（-C -）与进度解析。
+/// 用 HEAD 拿一次总大小（拿不到就 0：进度只显示已下字节）。
+fn content_length(url: &str, referer: Option<&str>) -> Option<i64> {
+    let curl = find_curl()?;
+    let mut cmd = crate::proc::quiet(curl);
+    cmd.args(["-sIL", "--max-time", "15", "-A", UA]);
+    crate::netproxy::apply(&mut cmd);
+    if let Some(r) = referer {
+        cmd.args(["-e", r]);
+    }
+    let out = cmd.arg(url).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+    let mut len = None;
+    for line in text.lines() {
+        if let Some(v) = line.trim().strip_prefix("content-length:") {
+            if let Ok(n) = v.trim().parse::<i64>() {
+                len = Some(n);
+            }
+        }
+    }
+    len
+}
+
+/// 用 curl 下载单个 URL，带断点续传（-C -）与进度回报。
+/// 进度靠轮询分片文件大小：curl 的 `--write-out` 只在结束时给一行，下载 1GB+ 时
+/// 面板会一直停在 0% 看起来像卡死。
 pub fn download_one(
     app: &AppHandle,
     task_id: i64,
@@ -625,6 +651,35 @@ pub fn download_one(
         .spawn()
         .map_err(|e| format!("启动 curl 失败: {e}"))?;
 
+    let total = content_length(url, referer).unwrap_or(0);
+    let mut last = -1i64;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {}
+            Err(_) => break,
+        }
+        std::thread::sleep(Duration::from_millis(600));
+        let cur = fs::metadata(&partial).map(|m| m.len() as i64).unwrap_or(0);
+        if cur == last {
+            continue;
+        }
+        last = cur;
+        let progress = if total > 0 {
+            (cur as f64 / total as f64).clamp(0.0, 0.999)
+        } else {
+            0.0
+        };
+        if let Ok(guard) = app.state::<crate::AppState>().inner_lock() {
+            if let Some(lib) = guard.library.as_ref() {
+                let _ = crate::db::update_download(&lib.conn, task_id, "running", progress, "", cur, total, None);
+            }
+        }
+        let _ = app.emit("download-progress", serde_json::json!({
+            "id": task_id, "state": "running", "progress": progress,
+            "bytesDone": cur, "bytesTotal": total,
+        }));
+    }
     let mut stdout = String::new();
     if let Some(mut out) = child.stdout.take() {
         let _ = out.read_to_string(&mut stdout);
@@ -752,8 +807,23 @@ pub fn ingest_downloaded(
 }
 
 /// 后台任务循环：启动时与网络恢复时调用，把 queued 任务逐个跑完。
+/// 队列单飞闸门：前端 30 秒一次的「续跑」和联网恢复都会调 start_downloads，
+/// 以前会叠出多个队列线程 → 同一条任务被多个 curl 同时写同一个 .part（写乱 + 白耗流量）。
+static QUEUE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct QueueGuard;
+impl Drop for QueueGuard {
+    fn drop(&mut self) {
+        QUEUE_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
+
 pub fn run_queue(app: AppHandle, root: PathBuf, max_items: usize) {
     std::thread::spawn(move || {
+        if QUEUE_ACTIVE.swap(true, Ordering::SeqCst) {
+            return; // 已经有队列在跑，这次直接忽略
+        }
+        let _guard = QueueGuard;
         let _ = app.emit("download-progress", serde_json::json!({"event": "queue-start"}));
         // 去重上线前可能堆了同一 URL 的多条任务行：只留最新一条
         {

@@ -323,15 +323,28 @@ pub fn run() {
                     std::thread::sleep(std::time::Duration::from_secs(4));
                     let Some(state) = handle.try_state::<AppState>() else { return };
                     let st = state.inner().clone();
-                    let Ok(ctx) = st.lock() else { return };
-                    let Ok(lib) = library(&ctx) else { return };
-                    if !db::needs_organize(&lib.root) {
-                        return;
-                    }
-                    if let Ok(report) = db::organize_numbered(lib, db::FOLDER_CAP) {
-                        let _ = db::apply_pending_hooks(&lib.conn);
-                        if report.moved > 0 {
-                            let _ = handle.emit("library-organized", report.moved);
+                    let has_queued = {
+                        let Ok(ctx) = st.lock() else { return };
+                        let Ok(lib) = library(&ctx) else { return };
+                        // 上次进程退出（含被强杀）留下的 running/paused 任务：启动时重新排队一次。
+                        // 运行中不能做这件事——会把正在下载的任务打回 queued，叠出第二个 curl。
+                        let _ = db::requeue_interrupted(&lib.conn);
+                        if db::needs_organize(&lib.root) {
+                            if let Ok(report) = db::organize_numbered(lib, db::FOLDER_CAP) {
+                                let _ = db::apply_pending_hooks(&lib.conn);
+                                if report.moved > 0 {
+                                    let _ = handle.emit("library-organized", report.moved);
+                                }
+                            }
+                        }
+                        db::list_downloads(&lib.conn, 200)
+                            .map(|l| l.iter().any(|t| t.state == "queued"))
+                            .unwrap_or(false)
+                    };
+                    // 静默启动时前端没开，队列也得自己跑起来（否则要等用户打开下载面板）
+                    if has_queued {
+                        if let Ok(root) = st.library_path() {
+                            crate::downloader::run_queue(handle.clone(), root, 50);
                         }
                     }
                 });

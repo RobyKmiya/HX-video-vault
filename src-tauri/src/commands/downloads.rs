@@ -136,13 +136,8 @@ pub(crate) fn remove_download(state: State<'_, AppState>, id: i64, delete_file: 
 #[tauri::command]
 pub(crate) fn start_downloads(state: State<'_, AppState>, app: AppHandle) -> Result<usize, String> {
     let root = state.library_path()?;
-    {
-        let ctx = state.lock()?;
-        let n = db::requeue_interrupted(&library(&ctx)?.conn)?;
-        if n > 0 {
-            let _ = app.emit("download-progress", serde_json::json!({"event": "requeued", "count": n}));
-        }
-    }
+    // 注意：这里**不能**再调 requeue_interrupted —— 它会把正在下载的 running 任务打回
+    // queued，前端 30 秒的「续跑」一触发就会叠出第二个下载。重启恢复只在启动时做一次。
     downloader::run_queue(app, root, 50);
     Ok(1)
 }
