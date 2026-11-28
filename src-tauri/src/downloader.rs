@@ -181,6 +181,9 @@ pub fn resolve(url: &str) -> Result<ResolveReport, String> {
     if site_of(url).ends_with("hanime1.me") {
         return resolve_hanime(url);
     }
+    if site_of(url).ends_with("rule34video.com") {
+        return resolve_rule34(url);
+    }
     let html = fetch_html(url)?;
     let candidates = extract_candidates(&html, url);
     let title_re = Regex::new(r"(?is)<title[^>]*>(.*?)</title>").ok();
@@ -199,6 +202,11 @@ pub fn resolve(url: &str) -> Result<ResolveReport, String> {
 /// 只抓页面元数据（标题/作者/标签），不下下载页——给浏览器脚本填表用。
 /// 非 hanime 站点只回标题，避免假装支持所有站。
 pub fn page_meta(url: &str) -> Result<(String, String, Vec<String>), String> {
+    if site_of(url).ends_with("rule34video.com") {
+        let html = fetch_html_with(url, Some("https://rule34video.com/"))?;
+        let (title, author, tags, _) = parse_rule34(&html);
+        return Ok((title, author, tags));
+    }
     if !site_of(url).ends_with("hanime1.me") {
         let html = fetch_html(url)?;
         let re = Regex::new(r"(?is)<title[^>]*>(.*?)</title>").map_err(|e| e.to_string())?;
@@ -314,6 +322,143 @@ fn push_hanime_tag(tags: &mut Vec<String>, raw: &str) {
     }
 }
 
+/// rule34video.com（KVS 内核）页面解析：
+/// 标题/作者/标签/各画质直链都在 `<script> var flashvars = {...}` 里，
+/// 画质键为 `video_url`(+`video_alt_url` / `2` / `3` / `4`)，配套 `*_text` 是 360p/480p/720p/1080p/2160p。
+/// 返回 (标题, 作者, 标签, [(画质, 直链)])。
+fn parse_rule34(html: &str) -> (String, String, Vec<String>, Vec<(String, String)>) {
+    let pick = |key: &str| -> String {
+        let pat = format!(r#"(?s){key}\s*:\s*'([^']*)'"#);
+        Regex::new(&pat)
+            .ok()
+            .and_then(|re| re.captures(html))
+            .map(|c| html_unescape(&c[1]).trim().to_string())
+            .unwrap_or_default()
+    };
+
+    let mut title = pick("video_title");
+    if title.is_empty() {
+        if let Ok(re) = Regex::new(r"(?is)<title[^>]*>(.*?)</title>") {
+            if let Some(c) = re.captures(html) {
+                title = html_unescape(&c[1])
+                    .trim()
+                    .trim_end_matches("- Rule34Video.com")
+                    .trim()
+                    .to_string();
+            }
+        }
+    }
+    let author = pick("video_models");
+    let mut tags: Vec<String> = Vec::new();
+    for raw in pick("video_tags").split(',') {
+        let t = raw.trim();
+        if !t.is_empty() && !tags.iter().any(|x| x == t) {
+            tags.push(t.to_string());
+        }
+    }
+
+    let pairs = [
+        ("video_url", "video_url_text"),
+        ("video_alt_url", "video_alt_url_text"),
+        ("video_alt_url2", "video_alt_url2_text"),
+        ("video_alt_url3", "video_alt_url3_text"),
+        ("video_alt_url4", "video_alt_url4_text"),
+    ];
+    let mut media: Vec<(String, String)> = Vec::new();
+    for (ukey, tkey) in pairs {
+        let u = pick(ukey);
+        if u.is_empty() || !u.starts_with("http") {
+            continue;
+        }
+        let q = normalize_quality(&pick(tkey), &u);
+        if !media.iter().any(|(_, x)| x == &u) {
+            media.push((q, u));
+        }
+    }
+    (title, author, tags, media)
+}
+
+/// rule34video：作品页 → 各画质直链（KVS flashvars）。下载要带站点 Referer。
+fn resolve_rule34(url: &str) -> Result<ResolveReport, String> {
+    let html = fetch_html_with(url, Some("https://rule34video.com/"))?;
+    let (title, author, tags, media) = parse_rule34(&html);
+    let title = if title.trim().is_empty() {
+        "rule34video".to_string()
+    } else {
+        title
+    };
+    let file_base: String = title
+        .chars()
+        .map(|c| if "<>:/\\|?*\"".contains(c) { '_' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string();
+    let mut candidates: Vec<MediaCandidate> = media
+        .into_iter()
+        .map(|(quality, url)| MediaCandidate {
+            quality,
+            url,
+            name: format!("{file_base}.mp4"),
+            kind: "video".into(),
+        })
+        .collect();
+    // 高画质优先（flashvars 通常已是 360p→2160p，这里再兜一次）
+    let rank = |c: &MediaCandidate| quality_rank(&c.quality);
+    candidates.sort_by_key(|c| std::cmp::Reverse(rank(c)));
+
+    let mut note = "rule34video".to_string();
+    if candidates.is_empty() {
+        note.push_str(" · 没抓到视频直链（可能需要登录/站点校验）——可先「记入影匣」，或在浏览器里点下载后把文件拖进影匣");
+    } else {
+        let best = candidates.first().map(|c| c.quality.as_str()).unwrap_or("");
+        note.push_str(&format!(" · 找到 {} 个画质", candidates.len()));
+        if !best.is_empty() {
+            note.push_str(&format!(" · 最高 {best}（已默认勾选）"));
+        }
+    }
+    if !author.is_empty() {
+        note.push_str(&format!(" · 作者：{author}"));
+    }
+    if !tags.is_empty() {
+        note.push_str(&format!(" · 标签：{}", tags.join("、")));
+    }
+    Ok(ResolveReport { site: "rule34video.com".into(), title, candidates, note, author, tags })
+}
+
+/// 画质标签归一化：站点给的文本五花八门（`4k`/`2160p`/`1080P`/空），
+/// 统一成 2160p/1440p/1080p/720p/480p/360p，排序和前端徽标才对得上。
+fn normalize_quality(raw: &str, url: &str) -> String {
+    let t = raw.trim().to_ascii_lowercase();
+    if t.contains("2160") || t.contains("4k") {
+        "2160p".into()
+    } else if t.contains("1440") {
+        "1440p".into()
+    } else if t.contains("1080") {
+        "1080p".into()
+    } else if t.contains("720") {
+        "720p".into()
+    } else if t.contains("480") {
+        "480p".into()
+    } else if t.contains("360") {
+        "360p".into()
+    } else {
+        quality_of(url)
+    }
+}
+
+/// 画质档位（数字越大越好），供排序与「最高画质」判断
+fn quality_rank(q: &str) -> u8 {
+    match q {
+        "2160p" => 6,
+        "1440p" => 5,
+        "1080p" => 4,
+        "720p" => 3,
+        "480p" => 2,
+        "360p" => 1,
+        _ => 0,
+    }
+}
+
 fn resolve_hanime(url: &str) -> Result<ResolveReport, String> {
     let id = hanime_id(url).ok_or("链接里没有 v= 作品号")?;
     let watch_url = format!("https://hanime1.me/watch?v={id}");
@@ -347,14 +492,8 @@ fn resolve_hanime(url: &str) -> Result<ResolveReport, String> {
     }
     // 画质排序：2160/4K > 1440 > 1080 > 720 > 480（与 quality_of 同一口径，避免令牌误判）
     let rank = |u: &String| -> u8 {
-        match quality_of(u).as_str() {
-            "2160p" => 0,
-            "1440p" => 1,
-            "1080p" => 2,
-            "720p" => 3,
-            "480p" => 4,
-            _ => 5,
-        }
+        // 档位越大越好，排序时反向
+        u8::MAX - quality_rank(&quality_of(u))
     };
     urls.sort_by_key(rank);
     // 同一画质可能有多个 CDN 镜像（vdownload-7 / vdownload-8…）：按画质去重，
@@ -667,9 +806,12 @@ pub fn run_queue(app: AppHandle, root: PathBuf, max_items: usize) {
             let out_dir = root.join("downloads");
             let target = if task.target_path.is_empty() {
                 // hanime 直链挂在 vdownload.hembed.com，文件名用作品标题
-                let is_hanime_media =
-                    task.site.contains("hanime1") || task.site.contains("hembed");
-                if is_hanime_media && !task.title.trim().is_empty() {
+                // 这些站点的直链文件名是 3160935_2160p.mp4/令牌 这种，不能用它当文件名，
+                // 统一用作品标题命名（下载后按标题挂标签/出处也靠它）
+                let title_named = task.site.contains("hanime1")
+                    || task.site.contains("hembed")
+                    || task.site.contains("rule34video");
+                if title_named && !task.title.trim().is_empty() {
                     let mut n = safe_name(&task.title);
                     if !n.to_ascii_lowercase().ends_with(".mp4") {
                         n.push_str(".mp4");
@@ -684,6 +826,8 @@ pub fn run_queue(app: AppHandle, root: PathBuf, max_items: usize) {
             // hembed 是 hanime 的视频 CDN，同样要带站点 Referer
             let referer = if task.site.contains("hanime1") || task.site.contains("hembed") {
                 Some("https://hanime1.me/")
+            } else if task.site.contains("rule34video") {
+                Some("https://rule34video.com/")
             } else {
                 None
             };
@@ -759,6 +903,51 @@ mod tests {
         assert!(list.iter().any(|c| c.url.contains("BIG_BUCK_BUNNY.mp4") && c.kind == "video"));
         assert!(list.iter().any(|c| c.url == "https://example.com/videos/ep02.mkv"));
         assert!(list.iter().any(|c| c.url.contains("trailer.webm")));
+    }
+
+    #[test]
+    fn parse_rule34_flashvars() {
+        let html = r#"<html><head><title>Eula x Hutao Full video</title></head><body>
+<script>
+var flashvars = {
+  video_title: 'Eula x Hutao Full video',
+  video_models: 'Sodeno19',
+  video_tags: 'hu tao (genshin impact), eula (genshin impact), foot focus, blowjob',
+  video_url: 'https://rule34video.com/get_file/47/a/3160000/3160935/3160935_360.mp4/?v-acctoken=x',
+  video_url_text: '360p',
+  video_alt_url: 'https://rule34video.com/get_file/47/b/3160000/3160935/3160935_480.mp4/?v-acctoken=x',
+  video_alt_url_text: '480p',
+  video_alt_url2: 'https://rule34video.com/get_file/47/c/3160000/3160935/3160935_720.mp4/?v-acctoken=x',
+  video_alt_url2_text: '720p',
+  video_alt_url3: 'https://rule34video.com/get_file/47/d/3160000/3160935/3160935_1080.mp4/?v-acctoken=x',
+  video_alt_url3_text: '1080p',
+  video_alt_url4: 'https://rule34video.com/get_file/47/e/3160000/3160935/3160935_2160p.mp4/?v-acctoken=x',
+  video_alt_url4_text: '4k',
+  postfix: '_360.mp4'
+};
+</script></body></html>"#;
+        let (title, author, tags, media) = parse_rule34(html);
+        assert_eq!(title, "Eula x Hutao Full video");
+        assert_eq!(author, "Sodeno19");
+        assert!(tags.iter().any(|t| t == "foot focus"), "标签没抓到：{tags:?}");
+        let qs: Vec<&str> = media.iter().map(|(q, _)| q.as_str()).collect();
+        assert_eq!(qs, vec!["360p", "480p", "720p", "1080p", "2160p"], "画质档位不对：{qs:?}");
+        assert!(media.iter().all(|(_, u)| u.contains("v-acctoken")), "直链丢了令牌");
+    }
+
+    /// rule34video 真机自检（默认跳过）：`cargo test --lib resolve_rule34_real -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn resolve_rule34_real() {
+        let rep = resolve("https://rule34video.com/video/3160935/eula-x-hutao-full-video/")
+            .expect("解析应成功");
+        println!("note = {}", rep.note);
+        for c in &rep.candidates {
+            println!("quality={:<7} url={}", c.quality, c.url);
+        }
+        assert!(rep.candidates.len() >= 4, "画质档位太少：{}", rep.candidates.len());
+        assert_eq!(rep.candidates[0].quality, "2160p", "默认应是最高画质");
+        assert_eq!(rep.author, "Sodeno19");
     }
 
     /// 真机自检（默认跳过；网络可用时跑 `cargo test --lib resolve_real_page -- --ignored --nocapture`）：

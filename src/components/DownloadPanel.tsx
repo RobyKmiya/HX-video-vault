@@ -7,11 +7,12 @@ import type { DownloadTask, ResolveReport, Tag } from "../types";
 /** 画质排序：数字越大越好；没标注的排最后 */
 function qualityRank(q?: string) {
   switch (q) {
-    case "2160p": return 5;
-    case "1440p": return 4;
-    case "1080p": return 3;
-    case "720p": return 2;
-    case "480p": return 1;
+    case "2160p": return 6;
+    case "1440p": return 5;
+    case "1080p": return 4;
+    case "720p": return 3;
+    case "480p": return 2;
+    case "360p": return 1;
     default: return 0;
   }
 }

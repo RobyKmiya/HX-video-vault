@@ -222,6 +222,38 @@ Shift 连选区间、Ctrl 单击切换、**空白处拖拽框选**（拖到边�
 - 单实例：第二个实例带 `--silent` 时不会把已有窗口叫到前台。
 - 验收现状不要截图，用 `/ping`、`/stats`、数据库只读查询确认。
 
+## 6.4.1 新站点适配方法（含控制台取样脚本）
+
+1. 先自己抓一次页面（影匣跑系统代理，命令行同样能通），存成 HTML 再慢慢拆。
+2. 找线索：`og:title` / `<title>`、`meta[name=keywords]`、`<video src>`、`var flashvars = {...}`（KVS 内核，rule34video 就是）、`application/ld+json`。
+3. 让管理员在浏览器 DevTools 控制台跑下面的取样脚本，把 JSON 粘回来（登录页/反爬页尤其需要）：
+
+```js
+(() => {
+  const html = document.documentElement.innerHTML;
+  const fv = (k) => (html.match(new RegExp(k + "\\s*:\\s*'([^']*)'")) || [])[1] || "";
+  const pairs = [["video_url","video_url_text"],["video_alt_url","video_alt_url_text"],
+                 ["video_alt_url2","video_alt_url2_text"],["video_alt_url3","video_alt_url3_text"],
+                 ["video_alt_url4","video_alt_url4_text"]];
+  const v = document.querySelector("video");
+  const out = {
+    url: location.href,
+    title: fv("video_title") || document.querySelector('meta[property="og:title"]')?.content || document.title,
+    author: fv("video_models") || document.querySelector('a[href*="/models/"]')?.textContent?.trim() || "",
+    tags: (fv("video_tags") || document.querySelector('meta[name="keywords"]')?.content || "")
+            .split(",").map(s => s.trim()).filter(Boolean),
+    candidates: pairs.map(([u, t]) => ({ quality: fv(t), url: fv(u) })).filter(c => c.url),
+    dom: { src: v ? (v.currentSrc || v.src) : "", sources: [...document.querySelectorAll("video source")].map(s => s.src) },
+  };
+  console.log(out);
+  copy(JSON.stringify(out, null, 2));
+  console.log("已复制 JSON，直接贴给 Agent");
+})();
+```
+
+4. 写解析器：`downloader.rs` 的 `resolve()` 按域名分流，`page_meta()` 同步加分支（油猴面板自动填）；画质一律 `normalize_quality`；要来路的站点补 `run_queue` 里的 `referer`。
+5. 两条测试：解析单测（裁剪真实 HTML）+ `#[ignore]` 真机自检。
+
 ## 6.5 网页入库（油猴脚本）
 
 1. 装 Tampermonkey / Violentmonkey（Edge 扩展商店搜「篡改猴」）；
@@ -274,6 +306,7 @@ Shift 连选区间、Ctrl 单击切换、**空白处拖拽框选**（拖到边�
 | 0.1.24 | 文件编辑/排序重构/16:9 网格（T-VV18） |
 | 0.1.25 | 最近入库视图 + 网格窗口化 + 进视口才抽帧 + v6 路径规范化去重；**库根收敛到 `F:\Hthings\Supervideo`** |
 | 0.1.26 | 画匣特性迁移：真无边框沉浸 / 播放器右键菜单 / 侧栏可拖宽 / 老板键 / 手势槽位 / Toast 分级；修 React #310 白屏 |
+| 1.2.13 | **单击不再进多选 + rule34video 适配**：① 网格交互改为「普通单击只开详情」，批量栏只在 **Ctrl/⌘ 切换、Shift 连选、框选、全选** 时出现；选择清空（批量操作完成/取消/移回收站/播放）自动退出多选。② 新增 `rule34video.com` 解析（KVS 内核）：从 `var flashvars` 取 `video_url`(+`video_alt_url`/`2`/`3`/`4`) 与 `*_text`，标题 `video_title`、作者 `video_models`、标签 `video_tags`；画质标签归一化（站点把 2160p 写成 `4k`，`normalize_quality` 统一为 2160p/1440p/1080p/720p/480p/360p），按档位排序取最高；下载带 `Referer: https://rule34video.com/`、文件名用作品标题（直链名是 `3160935_2160p.mp4`）；`/meta` 同步支持，油猴面板可自动填。**真机**：3160935 解析出 5 档 360p→2160p（最高 2160p、作者 Sodeno19、24 个标签），2160p 直链 HEAD 200 / 1,453,710,409 B。68 测全绿 |
 | 1.2.12 | **静默启动 + 显隐端点**：窗口配置改 `visible:false`，普通启动在 setup 里显式 `show()`，`--silent`/`--hidden` 启动则**全程不显示**（桥/下载/导出守护照常）；单实例冲突时静默启动**不会**把已在跑的窗口叫到前台（`focus_existing` 跳过）。桥新增 `GET/POST /window?action=hide|show|toggle`，供自动化藏窗/唤出。另修：候选「最高画质」标注只在**同名多画质**时出现，不同文件（剧集列表）显示「默认选中」，避免误标。**管理员要求：以后 Agent 启动影匣一律静默，不得弹窗（隐私）** |
 | 1.2.11 | **候选画质可见 + 默认最高画质**：`MediaCandidate` 加 `quality` 字段（2160p/1440p/1080p/720p/480p，`downloader::quality_of` 只看文件名、**不看 `?token=`**——实测令牌 `14kBIe…` 会把 480p 误判成 4K）；hanime 作品页没 2160p 时再抓下载页取并集，并按画质去重（同一画质有 vdownload-7/8 多镜像）。解析 note 改「找到 N 个画质 · 最高 720p（已默认勾选）」。面板候选从多选改**单选**（同名多画质只能选一个，避免覆盖），每行显示画质徽标、最高那条标「最高画质」，默认按画质取最高，按钮显示所选画质。真机自检 110652（该片真实最高就是 720p）通过；67 测全绿 + 1 个默认跳过的真机解析自检 |
 | 1.2.10 | **Edge 油猴脚本上 GitHub 并同步**：脚本升 **0.2.0**，头部加 `@updateURL`/`@downloadURL` 指向仓库 master raw（篡改猴自动升级）、`@homepageURL`/`@supportURL`；hanime 标签改读 `meta[name=keywords]`（不再抓 `search?genre=` 的 300+ 导航栏目）；「下载视频」改带 `page_url`，桥 `/download` 支持 `page_url` 并以作品页查重、**直链下载不再把过期 CDN 令牌当出处**；下载前先本地查重；Release 产物同时附 `yingxia-import.user.js`；新增 `tools/userscript/README.md`（安装/用法/接口表/限制）。坑 29 |

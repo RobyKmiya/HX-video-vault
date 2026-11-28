@@ -137,6 +137,8 @@ export default function App() {
   const [stats, setStats] = useState<Stats>(EMPTY_STATS);
 
   const [selected, setSelected] = useState<Set<number>>(new Set());
+  // 多选模式：只有 Ctrl/⌘/Shift 点击或框选才进入；普通单击只开详情，不弹批量栏
+  const [selectMode, setSelectMode] = useState(false);
   const [detailId, setDetailId] = useState<number | null>(null);
   const [player, setPlayer] = useState<PlaybackInfo | null>(null);
   const [statsOpen, setStatsOpen] = useState(false);
@@ -619,6 +621,7 @@ export default function App() {
       void setImmersiveMode(immersivePrefRef.current || immersiveDefaultRef.current);
       // 正在播的那条就是「当前选中的那条」，关掉播放器后网格要知道该高亮谁
       setSelected(new Set([id]));
+      setSelectMode(false);
       setDetailId((cur) => (cur === null ? null : id));
       await refreshMeta();
     } catch (e) { notify(String(e)); }
@@ -732,9 +735,23 @@ export default function App() {
   const orderIds = useMemo(() => videoPage.items.map((v) => v.id), [videoPage.items]);
 
   // 选择语义对齐 Windows 资源管理器：单击=单选、Ctrl=切换单条、Shift=从锚点连选、空白拖拽=框选
+  // 选择被清空（批量操作完成、取消、移入回收站…）时自动退出多选模式
+  useEffect(() => {
+    if (selected.size === 0) setSelectMode(false);
+  }, [selected.size]);
+
   const selectOne = (video: VideoItem, ev: ReactMouseEvent) => {
     const additive = ev.ctrlKey || ev.metaKey;
     const ranged = ev.shiftKey;
+    // 普通单击＝看详情（不进多选，不弹批量栏）；Ctrl/⌘ 或 Shift 才进入多选
+    if (!additive && !ranged) {
+      anchorRef.current = video.id;
+      setSelected(new Set([video.id]));
+      setSelectMode(false);
+      setDetailId(video.id);
+      return;
+    }
+    setSelectMode(true);
     setSelected((prev) => {
       if (ranged) {
         const ids = rangeSelection(orderIds, anchorRef.current, video.id);
@@ -751,7 +768,6 @@ export default function App() {
       return new Set([video.id]);
     });
     anchorRef.current = video.id;
-    if (!additive && !ranged) setDetailId(video.id);
   };
 
   // 全选：按当前筛选与排序选中**所有**匹配条目（不只已加载的那一屏）
@@ -768,6 +784,7 @@ export default function App() {
       }
       if (!ids.length) return;
       setSelected(new Set(ids));
+      setSelectMode(true);
       notify(`已全选 ${ids.length} 条`);
     } catch (e) { notify(String(e), "error"); }
   }, [view, debouncedSearch, activeTag, activeCollection, sortParam, notify]);
@@ -1040,6 +1057,7 @@ export default function App() {
         }
       });
       // Ctrl 框选 = 在原有选择上追加；普通框选 = 只保留框中的
+      if (hit.length) setSelectMode(true);
       setSelected(new Set([...bandBaseRef.current, ...hit]));
       if (main) {
         const mr = main.getBoundingClientRect();
@@ -1334,7 +1352,7 @@ export default function App() {
               </section>
             )}
 
-            {selected.size > 0 && (
+            {selectMode && selected.size > 0 && (
               <div className="bulk-bar">
                 <span>已选 <b>{selected.size}</b> 条</span>
                 {view === "trash" ? (
@@ -1394,7 +1412,7 @@ export default function App() {
                 </select>
                   </>
                 )}
-                <button className="btn small" onClick={() => setSelected(new Set())}>取消选择</button>
+                <button className="btn small" onClick={() => { setSelected(new Set()); setSelectMode(false); }}>取消选择</button>
                 {bulkTagOpen && (
                   <div className="bulk-tags">
                     {tags.map((t) => (
