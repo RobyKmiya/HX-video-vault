@@ -612,13 +612,15 @@ export default function App() {
 
   // 打开播放统一走这里：先试 mpv（支持字幕/倍速/IPC），拿不到就退回内置。
   // 首次打开与「上一条/下一条」共用同一条路径，避免翻页时上一集的 mpv 窗口留在屏幕上。
-  const openById = useCallback(async (id: number) => {
+  const openById = useCallback(async (id: number, opts?: { builtin?: boolean; immersive?: boolean }) => {
     try {
-      const took = await api.mpvOpen(id).catch(() => false);
+      // opts.builtin = 明确走内置播放器（网格双击/播放键：管理员要的是沉浸观影，
+      // mpv 是独立进程窗口，会抢焦点把主窗挤到后面，看起来像「最小化不见了」）
+      const took = opts?.builtin ? false : await api.mpvOpen(id).catch(() => false);
       if (!took) void api.mpvClose().catch(() => {});
       const result = await api.playback(id);
       setPlayer({ ...result, source: took ? "mpv" : result.source });
-      void setImmersiveMode(immersivePrefRef.current || immersiveDefaultRef.current);
+      void setImmersiveMode(opts?.immersive ?? (immersivePrefRef.current || immersiveDefaultRef.current));
       // 正在播的那条就是「当前选中的那条」，关掉播放器后网格要知道该高亮谁
       setSelected(new Set([id]));
       setSelectMode(false);
@@ -646,7 +648,11 @@ export default function App() {
     });
   }, []);
 
-  const openPlayer = (video: VideoItem) => { void openById(video.id); };
+  const openPlayer = (video: VideoItem) => {
+    // mp4/webm/mov 这类内置能直接播的：双击=沉浸观影；mkv/avi 等冷门格式仍走 mpv
+    const webPlayable = /\.(mp4|webm|mov|m4v)$/i.test(video.file_name || "");
+    void openById(video.id, { builtin: webPlayable, immersive: true });
+  };
 
   const movePlayer = async (delta: number) => {
     const items = videoPage.items;
