@@ -410,6 +410,16 @@ body.is-splitting * { cursor: col-resize !important; }
   background: #fff; margin: 12px; box-shadow: 0 0 6px rgba(0, 0, 0, .7);
 }
 .seek { position: relative; height: 5px; border-radius: 3px; background: rgba(255,255,255,.25); cursor: pointer; margin-bottom: 14px; }
+/* 命中区加高：外观仍是 5px，但上下各多 9px 可点/可拖，细条不再难点中 */
+.seek::before {
+  content: "";
+  position: absolute;
+  left: -2px;
+  right: -2px;
+  top: -9px;
+  bottom: -9px;
+  border-radius: 10px;
+}
 .seek-fill { position: absolute; left: 0; top: 0; bottom: 0; background: var(--amber); border-radius: 3px; }
 .seek-knob { position: absolute; top: 50%; width: 12px; height: 12px; background: #fff; border-radius: 50%; transform: translate(-50%, -50%); box-shadow: 0 1px 5px rgba(0,0,0,.4); }
 .control-row { display: flex; align-items: center; gap: 10px; }
