@@ -52,6 +52,26 @@ pub fn is_direct_media(url: &str) -> bool {
     EXTS.iter().any(|e| path.ends_with(&format!(".{e}")))
 }
 
+/// 从 URL/文件名推断画质标签：2160p / 1440p / 1080p / 720p / 480p，认不出就空串。
+pub fn quality_of(url: &str) -> String {
+    // 只看路径里的文件名：CDN 的 ?token= 里可能恰好含 "4k"/"720" 之类的字符，
+    // 拿整条 URL 判断会把 480p 误标成 2160p（实测 token `14kBIeitk8TBQ` 就踩过）。
+    let l = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
+    if l.contains("2160") || l.contains("4k") {
+        "2160p".into()
+    } else if l.contains("1440") {
+        "1440p".into()
+    } else if l.contains("1080") {
+        "1080p".into()
+    } else if l.contains("720") {
+        "720p".into()
+    } else if l.contains("480") {
+        "480p".into()
+    } else {
+        String::new()
+    }
+}
+
 /// 抓页面 HTML。只用于解析直链，绝不上传本地库内容。
 fn fetch_html(url: &str) -> Result<String, String> {
     fetch_html_with(url, None)
@@ -117,7 +137,7 @@ pub fn extract_candidates(html: &str, base: &str) -> Vec<MediaCandidate> {
             _ => "video",
         };
         let name = url.rsplit('/').next().unwrap_or("media").split('?').next().unwrap_or("media").to_string();
-        out.push(MediaCandidate { url, name, kind: kind.into() });
+        out.push(MediaCandidate { quality: quality_of(&url), url, name, kind: kind.into() });
     }
     // 一个页面里图片太多通常是缩略图，只保留少量样本交给用户判断
     let images = out.iter().filter(|c| c.kind == "image").count();
@@ -147,7 +167,12 @@ pub fn resolve(url: &str) -> Result<ResolveReport, String> {
         return Ok(ResolveReport {
             site: site_of(url),
             title: name.clone(),
-            candidates: vec![MediaCandidate { url: url.to_string(), name, kind: "video".into() }],
+            candidates: vec![MediaCandidate {
+                quality: quality_of(url),
+                url: url.to_string(),
+                name,
+                kind: "video".into(),
+            }],
             note: "直链媒体，直接下载".into(),
             author: String::new(),
             tags: Vec::new(),
@@ -307,7 +332,10 @@ fn resolve_hanime(url: &str) -> Result<ResolveReport, String> {
             urls.push(u);
         }
     }
-    if urls.is_empty() {
+    // 作品页有时只挂到中低画质（实测 110652 只有 720/480），下载页往往有更全的画质列表：
+    // 作品页没看到 2160p 就再抓一次下载页取并集，避免「最高画质」是假最高。
+    let has_top = urls.iter().any(|u| quality_of(u) == "2160p");
+    if !has_top {
         if let Ok(dl_html) = fetch_html_with(&dl_url, Some(&watch_url)) {
             for c in link_re.captures_iter(&dl_html) {
                 let u = c[0].replace("\\/", "/").replace("&amp;", "&");
@@ -317,22 +345,32 @@ fn resolve_hanime(url: &str) -> Result<ResolveReport, String> {
             }
         }
     }
-    // 画质排序：2160/4K > 1080 > 720 > 480
+    // 画质排序：2160/4K > 1440 > 1080 > 720 > 480（与 quality_of 同一口径，避免令牌误判）
     let rank = |u: &String| -> u8 {
-        let l = u.to_ascii_lowercase();
-        if l.contains("2160") || l.contains("4k") {
-            0
-        } else if l.contains("1080") {
-            1
-        } else if l.contains("720") {
-            2
-        } else if l.contains("480") {
-            3
-        } else {
-            4
+        match quality_of(u).as_str() {
+            "2160p" => 0,
+            "1440p" => 1,
+            "1080p" => 2,
+            "720p" => 3,
+            "480p" => 4,
+            _ => 5,
         }
     };
     urls.sort_by_key(rank);
+    // 同一画质可能有多个 CDN 镜像（vdownload-7 / vdownload-8…）：按画质去重，
+    // 只留排序后第一条，免得面板里出现两条一模一样的 720p。
+    let mut seen_quality: Vec<String> = Vec::new();
+    urls.retain(|u| {
+        let q = quality_of(u);
+        if q.is_empty() {
+            return true;
+        }
+        if seen_quality.contains(&q) {
+            return false;
+        }
+        seen_quality.push(q);
+        true
+    });
 
     let file_base: String = title
         .chars()
@@ -343,14 +381,31 @@ fn resolve_hanime(url: &str) -> Result<ResolveReport, String> {
     let file_base = if file_base.is_empty() { format!("hanime-{id}") } else { file_base };
     let candidates: Vec<MediaCandidate> = urls
         .into_iter()
-        .map(|url| MediaCandidate { url, name: format!("{file_base}.mp4"), kind: "video".into() })
+        .map(|url| MediaCandidate {
+            quality: quality_of(&url),
+            url,
+            name: format!("{file_base}.mp4"),
+            kind: "video".into(),
+        })
         .collect();
 
     let mut note = format!("hanime1 · 作品 {id}");
     if candidates.is_empty() {
         note.push_str(" · 服务器没抓到视频直链（多半被 hCaptcha 挡了）——请用浏览器油猴脚本的「下载视频」按钮，它能从已加载的页面里拿到直链");
     } else {
-        note.push_str(&format!(" · 找到 {} 个画质", candidates.len()));
+        let best = candidates
+            .iter()
+            .map(|c| c.quality.as_str())
+            .find(|q| !q.is_empty())
+            .unwrap_or("");
+        if best.is_empty() {
+            note.push_str(&format!(" · 找到 {} 个候选（未标注画质，默认勾选第一个）", candidates.len()));
+        } else {
+            note.push_str(&format!(
+                " · 找到 {} 个画质 · 最高 {best}（已默认勾选）",
+                candidates.len()
+            ));
+        }
     }
     // 作者/标签走结构化字段传给下载链路写 web_hooks；note 也保留一份供面板直接查看
     if !author.is_empty() {
@@ -704,6 +759,55 @@ mod tests {
         assert!(list.iter().any(|c| c.url.contains("BIG_BUCK_BUNNY.mp4") && c.kind == "video"));
         assert!(list.iter().any(|c| c.url == "https://example.com/videos/ep02.mkv"));
         assert!(list.iter().any(|c| c.url.contains("trailer.webm")));
+    }
+
+    /// 真机自检（默认跳过；网络可用时跑 `cargo test --lib resolve_real_page -- --ignored --nocapture`）：
+    /// 只解析页面，不下载，用来确认候选画质与「默认最高画质」文案。
+    #[test]
+    #[ignore]
+    fn resolve_real_page() {
+        let rep = resolve("https://hanime1.me/watch?v=110652").expect("解析应成功");
+        println!("note = {}", rep.note);
+        for c in &rep.candidates {
+            println!("quality={:<7} name={} url={}", c.quality, c.name, c.url);
+        }
+        assert!(!rep.candidates.is_empty());
+        let rank = |q: &str| match q {
+            "2160p" => 5,
+            "1440p" => 4,
+            "1080p" => 3,
+            "720p" => 2,
+            "480p" => 1,
+            _ => 0,
+        };
+        let first = rank(&rep.candidates[0].quality);
+        assert!(
+            rep.candidates.iter().all(|c| rank(&c.quality) <= first),
+            "第一条应是最高画质：{:?}",
+            rep.candidates.iter().map(|c| &c.quality).collect::<Vec<_>>()
+        );
+        let mut qs: Vec<&str> = rep.candidates.iter().map(|c| c.quality.as_str()).collect();
+        let before = qs.len();
+        qs.sort_unstable();
+        qs.dedup();
+        assert_eq!(qs.len(), before, "同一画质只应有一条：{:?}", rep.candidates.iter().map(|c| &c.quality).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn quality_labels_from_url() {
+        assert_eq!(quality_of("https://vdownload.hembed.com/409438-2160p.mp4"), "2160p");
+        assert_eq!(quality_of("https://x/a-4K.mp4"), "2160p");
+        assert_eq!(quality_of("https://x/%E7%89%87-1080p.mp4?secure=1"), "1080p");
+        assert_eq!(quality_of("https://x/a_720p.mp4"), "720p");
+        assert_eq!(quality_of("https://x/a-1440p.mp4"), "1440p");
+        // 令牌里的字符不能当画质（真实踩过：token=14kBIe... 被当成 4K）
+        assert_eq!(quality_of("https://x/110652-480p.mp4?token=14kBIeitk8TBQ"), "480p");
+        assert_eq!(quality_of("https://x/clip.mp4"), "");
+        // 页面里同名多画质：候选要带上画质，前端才分得清
+        let html = r#"<video src="https://cdn.x/a-1080p.mp4"></video><a href="https://cdn.x/a-720p.mp4">720</a>"#;
+        let list = extract_candidates(html, "https://x/watch/1");
+        let q: Vec<&str> = list.iter().map(|c| c.quality.as_str()).collect();
+        assert!(q.contains(&"1080p") && q.contains(&"720p"), "候选画质没带上：{q:?}");
     }
 
     #[test]

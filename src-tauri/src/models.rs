@@ -196,6 +196,9 @@ pub struct MediaCandidate {
     pub url: String,
     pub name: String,
     pub kind: String, // video | image | archive
+    /// 画质标签（2160p / 1080p / 720p…）：同名多画质时前端靠它区分，空串＝未知
+    #[serde(default)]
+    pub quality: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

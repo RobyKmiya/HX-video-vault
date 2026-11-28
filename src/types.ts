@@ -197,6 +197,8 @@ export interface MediaCandidate {
   url: string;
   name: string;
   kind: string;
+  /** 画质标签：2160p / 1080p / 720p…；空串＝未知 */
+  quality?: string;
 }
 
 export interface EnqueueResult {

@@ -4,6 +4,31 @@ import { api } from "../api";
 import { formatBytes, relativeTime } from "../format";
 import type { DownloadTask, ResolveReport, Tag } from "../types";
 
+/** 画质排序：数字越大越好；没标注的排最后 */
+function qualityRank(q?: string) {
+  switch (q) {
+    case "2160p": return 5;
+    case "1440p": return 4;
+    case "1080p": return 3;
+    case "720p": return 2;
+    case "480p": return 1;
+    default: return 0;
+  }
+}
+
+/** 默认选中「最高画质」的那条；都认不出就取第一个视频候选 */
+function pickBestIndex(candidates: { kind: string; quality?: string }[]) {
+  let best = -1;
+  let bestRank = -1;
+  candidates.forEach((c, i) => {
+    if (c.kind !== "video") return;
+    const r = qualityRank(c.quality);
+    if (r > bestRank) { bestRank = r; best = i; }
+  });
+  if (best >= 0) return best;
+  return candidates.findIndex((c) => c.kind === "video");
+}
+
 interface Props {
   tags: Tag[];
   onClose: () => void;
@@ -63,7 +88,7 @@ export function DownloadPanel({ tags, onClose, onImported, notify }: Props) {
       const r = await api.resolveLink(url.trim());
       setReport(r);
       // 默认只勾最高画质那一个：一页多画质是同一部片，全勾会重复下载
-      const best = r.candidates.findIndex((c) => c.kind === "video");
+      const best = pickBestIndex(r.candidates);
       setPicked(new Set(best >= 0 ? [best] : []));
       if (!r.note.startsWith("发现")) notify(r.note);
     } catch (e) { notify(String(e)); }
@@ -97,6 +122,11 @@ export function DownloadPanel({ tags, onClose, onImported, notify }: Props) {
       setReport(null); setUrl(""); await refresh();
     } catch (e) { notify(String(e)); }
   };
+
+  const bestIndex = pickBestIndex(report?.candidates ?? []);
+  const pickedQuality = report
+    ? [...picked].map((i) => report.candidates[i]?.quality || "").find(Boolean) || ""
+    : "";
 
   const stateLabel: Record<string, string> = {
     queued: "排队中", running: "下载中", paused: "已暂停", done: "已完成", failed: "失败", canceled: "已取消",
@@ -143,17 +173,22 @@ export function DownloadPanel({ tags, onClose, onImported, notify }: Props) {
               <p className="muted">{report.note}</p>
             </div>
             <button className="btn primary" onClick={() => void startDownload()}>
-              <Icon name="down" size={15} />下载勾选的 {picked.size} 项
+              <Icon name="down" size={15} />下载勾选的 {picked.size} 项{pickedQuality ? `（${pickedQuality}）` : ""}
             </button>
           </div>
+          {report.candidates.length > 1 && (
+            <p className="hint" style={{ marginTop: 0 }}>
+              同一部片的不同画质只能选一个，默认已选最高画质；文件名相同，靠画质标签区分。
+            </p>
+          )}
           <div className="candidate-list">
             {report.candidates.map((c, i) => (
-              <label key={`${c.url}-${i}`} className="candidate-row">
-                <input type="checkbox" checked={picked.has(i)} onChange={() => setPicked((s) => {
-                  const n = new Set(s); if (n.has(i)) n.delete(i); else n.add(i); return n;
-                })} />
+              <label key={`${c.url}-${i}`} className={`candidate-row${picked.has(i) ? " picked" : ""}`}>
+                <input type="radio" name="vv-quality" checked={picked.has(i)} onChange={() => setPicked(new Set([i]))} />
                 <span className={`candidate-kind ${c.kind}`}>{c.kind === "video" ? "视频" : c.kind === "image" ? "图片" : "压缩包"}</span>
+                {c.quality ? <span className="candidate-quality">{c.quality}</span> : null}
                 <span className="truncate" title={c.url}>{c.name}</span>
+                {i === bestIndex && report.candidates.length > 1 ? <span className="candidate-best">最高画质</span> : null}
               </label>
             ))}
             {report.candidates.length === 0 && (

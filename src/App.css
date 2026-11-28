@@ -455,6 +455,11 @@ body.is-splitting * { cursor: col-resize !important; }
 .candidate-kind { font-size: 10px; padding: 2px 6px; border-radius: 4px; background: var(--surface-2); color: var(--muted); flex: 0 0 auto; }
 .candidate-kind.video { background: var(--accent-soft); color: var(--accent); }
 .candidate-kind.archive { background: #fff4e0; color: #a35c00; }
+.candidate-row.picked { background: var(--surface-2); border-radius: 6px; }
+.candidate-quality { font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 4px;
+  background: var(--accent); color: #1c1815; flex: 0 0 auto; letter-spacing: .3px; }
+.candidate-best { font-size: 10px; padding: 2px 6px; border-radius: 4px; flex: 0 0 auto;
+  border: 1px solid var(--accent); color: var(--accent); }
 .task-list { display: flex; flex-direction: column; }
 .task-row { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line); }
 .task-row:last-child { border-bottom: 0; }
