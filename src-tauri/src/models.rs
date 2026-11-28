@@ -188,6 +188,9 @@ pub struct DownloadTask {
     pub error: String,
     pub bytes_done: i64,
     pub bytes_total: i64,
+    /// 已入库条目的封面路径（自选封面/接触表），空 = 还没有
+    #[serde(default)]
+    pub cover: String,
 }
 
 /// 站点解析结果：一个链接里发现的媒体候选
@@ -213,6 +216,9 @@ pub struct ResolveReport {
     /// 站点标签（同上）
     #[serde(default)]
     pub tags: Vec<String>,
+    /// 作品海报/缩略图（og:image 等），空 = 没有
+    #[serde(default)]
+    pub poster: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

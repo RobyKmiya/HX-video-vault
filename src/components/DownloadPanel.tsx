@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
+import { convertFileSrc } from "@tauri-apps/api/core";
 import { Icon } from "./Icons";
 import { api } from "../api";
+import { clearDraft, loadDraft, saveDraft } from "../downloadDraft";
 import { formatBytes, relativeTime } from "../format";
 import type { DownloadTask, ResolveReport, Tag } from "../types";
 
@@ -43,18 +45,31 @@ function pickBestIndex(candidates: { kind: string; name: string; quality?: strin
 
 interface Props {
   tags: Tag[];
+  /** 设置里的「下载器显示图片预览」，关掉就不加载海报/封面 */
+  previews?: boolean;
   onClose: () => void;
   onImported: () => void;
   notify: (m: string) => void;
 }
 
-export function DownloadPanel({ tags, onClose, onImported, notify }: Props) {
-  const [url, setUrl] = useState("");
+export function DownloadPanel({ tags, previews = true, onClose, onImported, notify }: Props) {
+  // 草稿从 localStorage 恢复：切到别的界面/关掉面板再回来，链接、标签、解析结果都还在。
+  // 只在首次挂载读一次，别每次渲染都摸 localStorage。
+  const [draft] = useState(loadDraft);
+  const [url, setUrl] = useState(draft.url);
   const [resolving, setResolving] = useState(false);
-  const [report, setReport] = useState<ResolveReport | null>(null);
-  const [picked, setPicked] = useState<Set<number>>(new Set());
+  const [report, setReport] = useState<ResolveReport | null>(draft.report);
+  const [picked, setPicked] = useState<Set<number>>(() => {
+    const best = draft.report ? pickBestIndex(draft.report.candidates) : -1;
+    return new Set(best >= 0 ? [best] : []);
+  });
   const [tasks, setTasks] = useState<DownloadTask[]>([]);
-  const [tagText, setTagText] = useState("");
+  const [tagText, setTagText] = useState(draft.tagText);
+  const [speeds, setSpeeds] = useState<Record<number, number>>({});
+
+  useEffect(() => {
+    saveDraft({ url, tagText, report });
+  }, [url, tagText, report]);
 
   const refresh = () => api.downloads().then(setTasks).catch((e) => notify(String(e)));
   useEffect(() => {
@@ -66,8 +81,19 @@ export function DownloadPanel({ tags, onClose, onImported, notify }: Props) {
       return listen("download-progress", (e) => {
         const p = e.payload as {
           id?: number; state?: string; event?: string;
-          ingested?: boolean; folderNo?: number; slotNo?: number; error?: string;
+          ingested?: boolean; folderNo?: number; slotNo?: number; error?: string; speed?: number;
         };
+        if (p.id && typeof p.speed === "number" && p.state === "running") {
+          setSpeeds((prev) => ({ ...prev, [p.id as number]: p.speed as number }));
+        }
+        if (p.id && (p.state === "done" || p.state === "paused")) {
+          setSpeeds((prev) => {
+            if (!(p.id as number in prev)) return prev;
+            const next = { ...prev };
+            delete next[p.id as number];
+            return next;
+          });
+        }
         if (p.state === "done") {
           if (p.ingested && p.folderNo) {
             notify(`已入库：${p.folderNo} 号夹 第 ${p.slotNo} 条（标签 / 原链接 / 作者已挂上）`);
@@ -131,7 +157,7 @@ export function DownloadPanel({ tags, onClose, onImported, notify }: Props) {
       }
       await api.startDownloads();
       if (queued > 0) notify(`已加入 ${queued} 个下载任务，完成后自动入库打标`);
-      setReport(null); setUrl(""); await refresh();
+      setReport(null); setUrl(""); clearDraft(); await refresh();
     } catch (e) { notify(String(e)); }
   };
 
@@ -141,6 +167,10 @@ export function DownloadPanel({ tags, onClose, onImported, notify }: Props) {
   const pickedQuality = report
     ? [...picked].map((i) => report.candidates[i]?.quality || "").find(Boolean) || ""
     : "";
+
+  const runningCount = tasks.filter((t) => t.state === "running").length;
+  const pausedCount = tasks.filter((t) => t.state === "paused").length;
+  const totalSpeed = Object.values(speeds).reduce((a, b) => a + b, 0);
 
   const stateLabel: Record<string, string> = {
     queued: "排队中", running: "下载中", paused: "已暂停", done: "已完成", failed: "失败", canceled: "已取消",
@@ -182,6 +212,9 @@ export function DownloadPanel({ tags, onClose, onImported, notify }: Props) {
       {report && (
         <div className="panel-card">
           <div className="resolve-head">
+            {previews && report.poster ? (
+              <img className="resolve-poster" src={report.poster} alt="" loading="lazy" />
+            ) : null}
             <div>
               <h2>{report.title || report.site}</h2>
               <p className="muted">{report.note}</p>
@@ -226,7 +259,15 @@ export function DownloadPanel({ tags, onClose, onImported, notify }: Props) {
 
       <div className="panel-card">
         <div className="resolve-head"><h2>下载队列</h2>
-          <div style={{ display: "flex", gap: 8 }}>
+          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+            {runningCount > 0 ? (
+              <span className="muted" style={{ fontSize: 12 }}>
+                并行 {runningCount} 条 · {formatBytes(totalSpeed)}/s
+              </span>
+            ) : null}
+            {pausedCount > 0 ? (
+              <span className="pause-chip">{pausedCount} 条暂停</span>
+            ) : null}
             <button className="btn small" onClick={async () => {
               try { await api.clearDoneDownloads(); await refresh(); } catch (e) { notify(String(e)); }
             }}>清空已完成</button>
@@ -237,12 +278,18 @@ export function DownloadPanel({ tags, onClose, onImported, notify }: Props) {
           <div className="task-list">
             {tasks.map((t) => (
               <div className="task-row" key={t.id}>
+                {previews && t.cover ? (
+                  <img className="task-cover" src={convertFileSrc(t.cover)} alt="" loading="lazy" />
+                ) : (
+                  <span className="task-cover placeholder" aria-hidden />
+                )}
                 <span className={`task-state ${t.state}`}>{stateLabel[t.state] || t.state}</span>
                 <div className="task-main">
                   <div className="task-title truncate" title={t.url}>{t.title || t.url}</div>
                   <div className="task-bar"><span style={{ width: `${Math.round(t.progress * 100)}%` }} /></div>
                   <div className="task-meta muted">
-                    {t.site} · {formatBytes(t.bytes_done)}{t.bytes_total ? ` / ${formatBytes(t.bytes_total)}` : ""} · {relativeTime(t.created_at)}
+                    {t.site} · {formatBytes(t.bytes_done)}{t.bytes_total ? ` / ${formatBytes(t.bytes_total)}` : ""}
+                    {t.state === "running" && speeds[t.id] ? ` · ${formatBytes(speeds[t.id])}/s` : ""} · {relativeTime(t.created_at)}
                     {t.error ? ` · ${t.error}` : ""}
                   </div>
                 </div>

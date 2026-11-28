@@ -136,8 +136,14 @@ pub(crate) fn remove_download(state: State<'_, AppState>, id: i64, delete_file: 
 #[tauri::command]
 pub(crate) fn start_downloads(state: State<'_, AppState>, app: AppHandle) -> Result<usize, String> {
     let root = state.library_path()?;
-    // 注意：这里**不能**再调 requeue_interrupted —— 它会把正在下载的 running 任务打回
-    // queued，前端 30 秒的「续跑」一触发就会叠出第二个下载。重启恢复只在启动时做一次。
+    // 只把 paused 的重新排队；**绝不能动 running** —— 那是正在下载的，
+    // 打回 queued 会让另一个工人再领一次，两个 curl 写同一个 .part（1.2.14 的教训）。
+    {
+        let ctx = state.lock()?;
+        if let Ok(lib) = library(&ctx) {
+            let _ = db::requeue_paused(&lib.conn);
+        }
+    }
     downloader::run_queue(app, root, 50);
     Ok(1)
 }

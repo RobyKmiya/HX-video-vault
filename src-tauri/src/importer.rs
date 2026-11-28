@@ -23,7 +23,7 @@ use crate::media;
 
 /// 每个区间夹的视频容量
 const CAP: u64 = 200;
-const CHUNK: usize = 4 * 1024 * 1024;
+const CHUNK: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ImportTask {
@@ -110,6 +110,12 @@ pub fn pick_target(order: &[String], counts: &std::collections::HashMap<String, 
 
 /// 目标夹内不重名的落盘名：原名可用则原样保留，冲突加 (2)、(3)…
 pub fn unique_target_name(dir: &Path, source: &Path) -> String {
+    unique_target_name_reserved(dir, source, &[])
+}
+
+/// 同上，但把「已经排在队列里、还没拷完」的目标也算冲突。
+/// 连续拖两批同名文件时，磁盘上还看不到第一批的成品，只看磁盘会算出同一个落点名。
+fn unique_target_name_reserved(dir: &Path, source: &Path, reserved: &[PathBuf]) -> String {
     let name = source
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
@@ -122,13 +128,15 @@ pub fn unique_target_name(dir: &Path, source: &Path) -> String {
         .extension()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "mp4".into());
+    let taken = |p: &Path| p.exists() || reserved.iter().any(|r| r == p);
     let first = dir.join(&name);
-    if !first.exists() {
+    if !taken(&first) {
         return name;
     }
     for n in 2..=9999 {
         let candidate = format!("{stem} ({n}).{ext}");
-        if !dir.join(&candidate).exists() {
+        let p = dir.join(&candidate);
+        if !taken(&p) {
             return candidate;
         }
     }
@@ -137,6 +145,15 @@ pub fn unique_target_name(dir: &Path, source: &Path) -> String {
 
 /// 把本批源文件分配到区间夹，产出复制任务（含防冲突后的最终落盘名）。
 pub fn plan_targets(import_root: &Path, sources: &[PathBuf]) -> Result<Vec<ImportTask>, String> {
+    plan_targets_reserved(import_root, sources, &[])
+}
+
+/// 规划落点：`reserved` 是队列里已占用的目标路径（避免两批导入撞同一个名字）。
+fn plan_targets_reserved(
+    import_root: &Path,
+    sources: &[PathBuf],
+    reserved: &[PathBuf],
+) -> Result<Vec<ImportTask>, String> {
     fs::create_dir_all(import_root).map_err(|e| format!("无法创建导入根目录: {e}"))?;
     let mut order: Vec<String> = Vec::new();
     let mut counts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
@@ -157,6 +174,15 @@ pub fn plan_targets(import_root: &Path, sources: &[PathBuf]) -> Result<Vec<Impor
         counts.insert(name, count);
     }
     order.sort_by_key(|n| folder_no(n).unwrap_or(0));
+    // 队列里已有任务的落点也要算进夹容量，否则第二批会挤进同一个夹的同一条
+    for p in reserved {
+        if let Some(parent) = p.parent().and_then(|x| x.file_name()) {
+            let dir_name = parent.to_string_lossy().to_string();
+            if folder_no(&dir_name).is_some() {
+                *counts.entry(dir_name).or_insert(0) += 1;
+            }
+        }
+    }
 
     let mut tasks = Vec::new();
     for src in sources {
@@ -171,7 +197,7 @@ pub fn plan_targets(import_root: &Path, sources: &[PathBuf]) -> Result<Vec<Impor
         }
         *counts.get_mut(&dir).unwrap() += 1;
         let size = fs::metadata(src).map(|m| m.len()).unwrap_or(0);
-        let target_name = unique_target_name(&import_root.join(&dir), src);
+        let target_name = unique_target_name_reserved(&import_root.join(&dir), src, reserved);
         tasks.push(ImportTask {
             source: src.clone(),
             target: import_root.join(dir).join(target_name),
@@ -238,6 +264,10 @@ fn copy_chunked(
 ) -> Result<(), String> {
     let mut reader = fs::File::open(&task.source).map_err(|e| format!("无法读取源文件: {e}"))?;
     let mut writer = fs::File::create(part).map_err(|e| format!("无法写临时文件: {e}"))?;
+    // 先按源大小占位：减少大文件复制时的碎片与元数据抖动（取消时整份 .part 会删掉）
+    if task.size > 0 {
+        let _ = writer.set_len(task.size);
+    }
     let mut buf = vec![0u8; CHUNK];
     let mut done: u64 = 0;
     let mut last_emit = -2.0f64;
@@ -344,14 +374,17 @@ pub fn enqueue(
     import_root: &Path,
     sources: &[PathBuf],
 ) -> Result<usize, String> {
-    let tasks = plan_targets(import_root, sources)?;
-    if tasks.is_empty() {
-        return Ok(0);
-    }
     let mut queued = 0usize;
     let start_worker;
     {
+        // 规划也放进锁里：两批同时拖进来时，第二批必须看到第一批已排队的目标，
+        // 否则会算出同样的落点名，拷的时候互相覆盖（「导入容易冲突」的根因）。
         let mut st = state_lock();
+        let reserved: Vec<PathBuf> = st.tasks.iter().map(|t| t.target.clone()).collect();
+        let tasks = plan_targets_reserved(import_root, sources, &reserved)?;
+        if tasks.is_empty() {
+            return Ok(0);
+        }
         // 同一源文件已在队列里就不再排（防重复拖拽）
         for t in &tasks {
             if st.tasks.iter().any(|x| x.source == t.source) {

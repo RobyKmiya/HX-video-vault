@@ -53,6 +53,9 @@ pub struct Settings {
     /// 自定义主色（#rrggbb），空 = 用主题默认橙
     #[serde(default)]
     pub accent: String,
+    /// 下载器是否显示图片预览（封面/海报）；关掉能省流量与内存
+    #[serde(default = "default_download_previews")]
+    pub download_previews: bool,
 }
 
 fn default_player_pref() -> String { "auto".into() }
@@ -60,6 +63,7 @@ fn default_double_click() -> String { "play".into() }
 fn default_show_card_info() -> bool { true }
 fn default_grid_zoom() -> f64 { 1.0 }
 fn default_theme() -> String { "dark".into() }
+fn default_download_previews() -> bool { true }
 
 impl Default for Settings {
     fn default() -> Self {
@@ -76,6 +80,7 @@ impl Default for Settings {
             grid_zoom: 1.0,
             theme: default_theme(),
             accent: String::new(),
+            download_previews: true,
         }
     }
 }

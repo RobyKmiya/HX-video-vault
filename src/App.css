@@ -932,3 +932,9 @@ body.banding, body.banding * { user-select: none; -webkit-user-select: none; }
   border: 0; background: none; color: var(--muted); font-size: 12px; cursor: pointer; padding: 0;
 }
 .we-log-toggle:hover { color: var(--text); }
+
+/* 下载器：解析海报、队列封面、暂停徽标 */
+.resolve-poster { width: 96px; height: 60px; object-fit: cover; border-radius: 8px; flex: 0 0 auto; border: 1px solid var(--line); }
+.task-cover { width: 44px; height: 30px; object-fit: cover; border-radius: 5px; flex: 0 0 auto; background: var(--surface-2); }
+.task-cover.placeholder { display: inline-block; border: 1px dashed var(--line); }
+.pause-chip { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #4a3a12; color: #ffc266; }

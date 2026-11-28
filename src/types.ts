@@ -156,6 +156,8 @@ export interface Settings {
   theme?: string;
   /** 自定义主色（#rrggbb），空 = 用主题默认 */
   accent?: string;
+  /** 下载器是否显示图片预览（海报/封面） */
+  download_previews?: boolean;
 }
 
 /** 移动对话框的目标文件夹（库根 + 各 auto 文件夹） */
@@ -191,6 +193,8 @@ export interface DownloadTask {
   error: string;
   bytes_done: number;
   bytes_total: number;
+  /** 已入库条目的封面路径，空 = 没有 */
+  cover?: string;
 }
 
 export interface MediaCandidate {
@@ -224,6 +228,8 @@ export interface ResolveReport {
   note: string;
   author?: string;
   tags?: string[];
+  /** 作品海报/缩略图（og:image），空 = 没有 */
+  poster?: string;
 }
 
 export interface EngineInfo {

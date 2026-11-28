@@ -108,3 +108,37 @@ pub fn clear_done_downloads(conn: &Connection) -> Result<usize, String> {
     )
     .map_err(|e| e.to_string())
 }
+
+/// 原子领取一条排队任务：两个下载工人不会抢到同一条（带 `state='queued'` 条件）。
+/// 领取成功即置 `running`，避免重复下载同一个文件（1.2.14 之前就是这样把分片写乱的）。
+pub fn claim_next_download(conn: &Connection) -> Result<Option<DownloadTask>, String> {
+    let id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM download_tasks WHERE state='queued' ORDER BY id ASC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some(id) = id else { return Ok(None) };
+    let changed = conn
+        .execute(
+            "UPDATE download_tasks SET state='running', updated_at=?2 WHERE id=?1 AND state='queued'",
+            params![id, now_secs()],
+        )
+        .map_err(|e| e.to_string())?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    get_download(conn, id).map(Some)
+}
+
+/// 把「暂停」的任务重新排队（离线/失败后由前端续跑或联网恢复触发）。
+/// **只动 paused，不动 running**——running 是正在下载的，打回 queued 会叠出第二个 curl。
+pub fn requeue_paused(conn: &Connection) -> Result<usize, String> {
+    conn.execute(
+        "UPDATE download_tasks SET state='queued', error='' WHERE state='paused'",
+        [],
+    )
+    .map_err(|e| e.to_string())
+}

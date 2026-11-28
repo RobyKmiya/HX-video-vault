@@ -103,6 +103,15 @@ fn fetch_html_with(url: &str, referer: Option<&str>) -> Result<String, String> {
     Ok(html)
 }
 
+/// 页面海报（og:image）：解析卡片和队列缩略图用，取不到就空串。
+fn og_image(html: &str) -> String {
+    Regex::new(r#"(?is)<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']"#)
+        .ok()
+        .and_then(|re| re.captures(html))
+        .map(|c| html_unescape(&c[1]).trim().to_string())
+        .unwrap_or_default()
+}
+
 fn absolutize(base: &str, raw: &str) -> String {
     let raw = raw.trim().replace("&amp;", "&").replace("\\/", "/");
     if raw.starts_with("http://") || raw.starts_with("https://") {
@@ -178,6 +187,7 @@ pub fn resolve(url: &str) -> Result<ResolveReport, String> {
             note: "直链媒体，直接下载".into(),
             author: String::new(),
             tags: Vec::new(),
+            poster: String::new(),
         });
     }
     if site_of(url).ends_with("hanime1.me") {
@@ -198,7 +208,15 @@ pub fn resolve(url: &str) -> Result<ResolveReport, String> {
     } else {
         format!("发现 {} 个媒体候选，勾选后开始下载", candidates.len())
     };
-    Ok(ResolveReport { site: site_of(url), title, candidates, note, author: String::new(), tags: Vec::new() })
+    Ok(ResolveReport {
+        site: site_of(url),
+        title,
+        candidates,
+        note,
+        author: String::new(),
+        tags: Vec::new(),
+        poster: og_image(&html),
+    })
 }
 
 /// 只抓页面元数据（标题/作者/标签），不下下载页——给浏览器脚本填表用。
@@ -424,7 +442,15 @@ fn resolve_rule34(url: &str) -> Result<ResolveReport, String> {
     if !tags.is_empty() {
         note.push_str(&format!(" · 标签：{}", tags.join("、")));
     }
-    Ok(ResolveReport { site: "rule34video.com".into(), title, candidates, note, author, tags })
+    Ok(ResolveReport {
+        site: "rule34video.com".into(),
+        title,
+        candidates,
+        note,
+        author,
+        tags,
+        poster: og_image(&html),
+    })
 }
 
 /// 画质标签归一化：站点给的文本五花八门（`4k`/`2160p`/`1080P`/空），
@@ -562,6 +588,7 @@ fn resolve_hanime(url: &str) -> Result<ResolveReport, String> {
         note,
         author,
         tags,
+        poster: og_image(&watch_html),
     })
 }
 
@@ -619,81 +646,135 @@ pub fn download_one(
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let partial = target.with_extension(format!("{}.part", target.extension().and_then(|s| s.to_str()).unwrap_or("bin")));
-    let mut args: Vec<String> = vec![
-        "-sSL".into(), "--fail".into(),
-        "--retry".into(), "3".into(), "--retry-delay".into(), "2".into(),
-        "--connect-timeout".into(), "15".into(),
-        "-A".into(), UA.into(),
-        "-C".into(), "-".into(),
-    ];
-    if let Some(r) = referer {
-        args.push("-e".into());
-        args.push(r.to_string());
-    }
-    let start = if partial.is_file() { fs::metadata(&partial).map(|m| m.len()).unwrap_or(0) } else { 0 };
-    if start > 0 {
-        args.push("--continue-at".into());
-        args.push(format!("{start}"));
-    }
-    args.push("-o".into());
-    args.push(partial.to_string_lossy().to_string());
-    args.push("--write-out".into());
-    args.push("%{size_download} %{content_type}".into());
-    args.push(url.into());
-
-    let mut cmd = crate::proc::quiet(curl);
-    cmd.args(&args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    crate::netproxy::apply(&mut cmd);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("启动 curl 失败: {e}"))?;
-
+    let partial = target.with_extension(format!(
+        "{}.part",
+        target.extension().and_then(|s| s.to_str()).unwrap_or("bin")
+    ));
     let total = content_length(url, referer).unwrap_or(0);
-    let mut last = -1i64;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {}
-            Err(_) => break,
+
+    // 一次停滞（45 秒没有任何字节增长）就杀掉 curl 重来一次；第二次还停滞才判失败。
+    // 网络抖动时 curl 自带的 --retry 只管连接层，卡在传了一半的 socket 上是不会自愈的。
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        let mut args: Vec<String> = vec![
+            "-sSL".into(),
+            "--fail".into(),
+            "--retry".into(),
+            "3".into(),
+            "--retry-delay".into(),
+            "2".into(),
+            "--connect-timeout".into(),
+            "15".into(),
+            "--speed-limit".into(),
+            "1024".into(),
+            "--speed-time".into(),
+            "60".into(),
+            "-A".into(),
+            UA.into(),
+            "-C".into(),
+            "-".into(),
+        ];
+        if let Some(r) = referer {
+            args.push("-e".into());
+            args.push(r.to_string());
         }
-        std::thread::sleep(Duration::from_millis(600));
-        let cur = fs::metadata(&partial).map(|m| m.len() as i64).unwrap_or(0);
-        if cur == last {
-            continue;
-        }
-        last = cur;
-        let progress = if total > 0 {
-            (cur as f64 / total as f64).clamp(0.0, 0.999)
+        let start_at = if partial.is_file() {
+            fs::metadata(&partial).map(|m| m.len()).unwrap_or(0)
         } else {
-            0.0
+            0
         };
-        if let Ok(guard) = app.state::<crate::AppState>().inner_lock() {
-            if let Some(lib) = guard.library.as_ref() {
-                let _ = crate::db::update_download(&lib.conn, task_id, "running", progress, "", cur, total, None);
+        if start_at > 0 {
+            args.push("--continue-at".into());
+            args.push(format!("{start_at}"));
+        }
+        args.push("-o".into());
+        args.push(partial.to_string_lossy().to_string());
+        args.push("--write-out".into());
+        args.push("%{size_download} %{content_type}".into());
+        args.push(url.into());
+
+        let mut cmd = crate::proc::quiet(curl.clone());
+        cmd.args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        crate::netproxy::apply(&mut cmd);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("启动 curl 失败: {e}"))?;
+
+        let mut last_bytes = -1i64;
+        let mut last_tick = std::time::Instant::now();
+        let mut stall_ticks = 0u32;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => {}
+                Err(_) => break,
+            }
+            std::thread::sleep(Duration::from_millis(600));
+            let cur = fs::metadata(&partial).map(|m| m.len() as i64).unwrap_or(0);
+            if cur != last_bytes {
+                stall_ticks = 0;
+                let dt = last_tick.elapsed().as_secs_f64().max(0.001);
+                let speed = ((cur - last_bytes.max(0)) as f64 / dt) as i64;
+                last_bytes = cur;
+                last_tick = std::time::Instant::now();
+                let progress = if total > 0 {
+                    (cur as f64 / total as f64).clamp(0.0, 0.999)
+                } else {
+                    0.0
+                };
+                if let Ok(guard) = app.state::<crate::AppState>().inner_lock() {
+                    if let Some(lib) = guard.library.as_ref() {
+                        let _ = crate::db::update_download(
+                            &lib.conn, task_id, "running", progress, "", cur, total, None,
+                        );
+                    }
+                }
+                let _ = app.emit(
+                    "download-progress",
+                    serde_json::json!({
+                        "id": task_id, "state": "running", "progress": progress,
+                        "bytesDone": cur, "bytesTotal": total, "speed": speed,
+                    }),
+                );
+            } else {
+                stall_ticks += 1;
+                if stall_ticks >= 75 {
+                    // 45 秒没有任何进展：杀掉重来（分片保留，下一次从断点续）
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    last_err = "下载停滞 45 秒".into();
+                    break;
+                }
             }
         }
-        let _ = app.emit("download-progress", serde_json::json!({
-            "id": task_id, "state": "running", "progress": progress,
-            "bytesDone": cur, "bytesTotal": total,
-        }));
+
+        let mut stdout = String::new();
+        if let Some(mut out) = child.stdout.take() {
+            let _ = out.read_to_string(&mut stdout);
+        }
+        let status = child.wait().map_err(|e| e.to_string())?;
+        if !status.success() {
+            last_err = "网络中断（分片保留，联网后可续传）".into();
+            if attempt == 0 {
+                continue;
+            }
+            let _ = app.emit(
+                "download-progress",
+                serde_json::json!({"id": task_id, "state": "paused", "error": last_err}),
+            );
+            return Err(last_err);
+        }
+        fs::rename(&partial, target).map_err(|e| format!("保存文件失败: {e}"))?;
+        let done = fs::metadata(target).map(|m| m.len() as i64).unwrap_or(0);
+        return Ok((done, done.max(total)));
     }
-    let mut stdout = String::new();
-    if let Some(mut out) = child.stdout.take() {
-        let _ = out.read_to_string(&mut stdout);
-    }
-    let status = child.wait().map_err(|e| e.to_string())?;
-    if !status.success() {
-        let _ = app.emit("download-progress", serde_json::json!({
-            "id": task_id, "state": "paused", "error": "网络中断，联网后可续传",
-        }));
-        return Err("下载中断（将保留分片，联网后可续传）".into());
-    }
-    fs::rename(&partial, target).map_err(|e| format!("保存文件失败: {e}"))?;
-    let done = fs::metadata(target).map(|m| m.len() as i64).unwrap_or(0);
-    Ok((done, done))
+    let _ = app.emit(
+        "download-progress",
+        serde_json::json!({"id": task_id, "state": "paused", "error": last_err}),
+    );
+    Err(if last_err.is_empty() { "下载失败".into() } else { last_err })
 }
 
 /// 解析 URL 里的文件名，清洗成安全名。
@@ -818,13 +899,22 @@ impl Drop for QueueGuard {
     }
 }
 
-pub fn run_queue(app: AppHandle, root: PathBuf, max_items: usize) {
+/// 同时下载几条。2 条能明显提速（不同站点/不同分片），又不会把磁盘和带宽打满。
+const WORKERS: usize = 2;
+/// 空闲轮询间隔与收工阈值：3 分钟没任务就退出，下次触发再起。
+const IDLE_SLEEP_SECS: u64 = 5;
+const IDLE_ROUNDS: u32 = 36;
+
+pub fn run_queue(app: AppHandle, root: PathBuf, _max_items: usize) {
     std::thread::spawn(move || {
         if QUEUE_ACTIVE.swap(true, Ordering::SeqCst) {
             return; // 已经有队列在跑，这次直接忽略
         }
         let _guard = QueueGuard;
-        let _ = app.emit("download-progress", serde_json::json!({"event": "queue-start"}));
+        let _ = app.emit(
+            "download-progress",
+            serde_json::json!({"event": "queue-start", "workers": WORKERS}),
+        );
         // 去重上线前可能堆了同一 URL 的多条任务行：只留最新一条
         {
             let st = app.state::<crate::AppState>().clone();
@@ -834,126 +924,150 @@ pub fn run_queue(app: AppHandle, root: PathBuf, max_items: usize) {
                 }
             }
         }
-        let mut idle_rounds = 0;
-        loop {
-            let task: Option<DownloadTask> = {
-                let st = app.state::<crate::AppState>().clone();
-                let Ok(guard) = st.inner_lock() else { return; };
-                let Ok(lib) = guard.library.as_ref().ok_or("库未打开") else { return; };
-                let Ok(list) = crate::db::list_downloads(&lib.conn, 200) else { return; };
-                list.into_iter().find(|t| t.state == "queued")
-            };
-            let Some(task) = task else {
-                idle_rounds += 1;
-                if idle_rounds > 20 { break; } // 约 5 分钟无任务退出，由前端再次触发
-                std::thread::sleep(Duration::from_secs(15));
-                continue;
-            };
-            idle_rounds = 0;
-            if !network_ok() {
-                let _ = app.emit("download-progress", serde_json::json!({
-                    "id": task.id, "state": "paused", "error": "离线，等待联网自动续传",
-                }));
-                {
-                    let st = app.state::<crate::AppState>().clone();
-                let Ok(guard) = st.inner_lock() else { return; };
-                    if let Ok(lib) = guard.library.as_ref().ok_or("库未打开") {
-                        let _ = crate::db::update_download(&lib.conn, task.id, "paused", task.progress, "离线等待续传", task.bytes_done, task.bytes_total, None);
-                    }
-                }
-                std::thread::sleep(Duration::from_secs(20));
-                continue;
+        let mut handles = Vec::new();
+        for _ in 0..WORKERS {
+            let a = app.clone();
+            let r = root.clone();
+            handles.push(std::thread::spawn(move || worker_loop(a, r)));
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+        let _ = app.emit("download-progress", serde_json::json!({"event": "queue-idle"}));
+    });
+}
+
+/// 单个下载工人：原子领取一条 queued 任务（`claim_next_download` 带状态条件，
+/// 两个工人不会抢到同一条），下完再领，直到队列空。
+fn worker_loop(app: AppHandle, root: PathBuf) {
+    let mut idle = 0u32;
+    loop {
+        let task: Option<DownloadTask> = {
+            let st = app.state::<crate::AppState>().clone();
+            let Ok(guard) = st.inner_lock() else { return };
+            let Some(lib) = guard.library.as_ref() else { return };
+            crate::db::claim_next_download(&lib.conn).ok().flatten()
+        };
+        let Some(task) = task else {
+            idle += 1;
+            if idle > IDLE_ROUNDS {
+                return;
             }
-            // 标记 running
-            {
-                let st = app.state::<crate::AppState>().clone();
-                let Ok(guard) = st.inner_lock() else { return; };
-                if let Ok(lib) = guard.library.as_ref().ok_or("库未打开") {
-                    let _ = crate::db::update_download(&lib.conn, task.id, "running", 0.0, "", task.bytes_done, task.bytes_total, None);
+            std::thread::sleep(Duration::from_secs(IDLE_SLEEP_SECS));
+            continue;
+        };
+        idle = 0;
+        let _ = app.emit(
+            "download-progress",
+            serde_json::json!({"id": task.id, "state": "running"}),
+        );
+        if !network_ok() {
+            let st = app.state::<crate::AppState>().clone();
+            if let Ok(guard) = st.inner_lock() {
+                if let Some(lib) = guard.library.as_ref() {
+                    let _ = crate::db::update_download(
+                        &lib.conn, task.id, "paused", task.progress,
+                        "离线，等待联网续传", task.bytes_done, task.bytes_total, None,
+                    );
                 }
             }
-            let _ = app.emit("download-progress", serde_json::json!({"id": task.id, "state": "running"}));
-            let out_dir = root.join("downloads");
-            let target = if task.target_path.is_empty() {
-                // hanime 直链挂在 vdownload.hembed.com，文件名用作品标题
-                // 这些站点的直链文件名是 3160935_2160p.mp4/令牌 这种，不能用它当文件名，
-                // 统一用作品标题命名（下载后按标题挂标签/出处也靠它）
-                let title_named = task.site.contains("hanime1")
-                    || task.site.contains("hembed")
-                    || task.site.contains("rule34video");
-                if title_named && !task.title.trim().is_empty() {
-                    let mut n = safe_name(&task.title);
-                    if !n.to_ascii_lowercase().ends_with(".mp4") {
-                        n.push_str(".mp4");
-                    }
-                    out_dir.join(n)
-                } else {
-                    out_dir.join(safe_name(&task.url))
+            let _ = app.emit(
+                "download-progress",
+                serde_json::json!({"id": task.id, "state": "paused", "error": "离线，等待联网续传"}),
+            );
+            std::thread::sleep(Duration::from_secs(10));
+            continue;
+        }
+
+        let out_dir = root.join("downloads");
+        let target = if task.target_path.is_empty() {
+            // 这些站点的直链文件名是 3160935_2160p.mp4/令牌 这种，不能用它当文件名，
+            // 统一用作品标题命名（下载后按标题挂标签/出处也靠它）
+            let title_named = task.site.contains("hanime1")
+                || task.site.contains("hembed")
+                || task.site.contains("rule34video");
+            if title_named && !task.title.trim().is_empty() {
+                let mut n = safe_name(&task.title);
+                if !n.to_ascii_lowercase().ends_with(".mp4") {
+                    n.push_str(".mp4");
                 }
+                out_dir.join(n)
             } else {
-                PathBuf::from(&task.target_path)
-            };
-            // hembed 是 hanime 的视频 CDN，同样要带站点 Referer
-            let referer = if task.site.contains("hanime1") || task.site.contains("hembed") {
-                Some("https://hanime1.me/")
-            } else if task.site.contains("rule34video") {
-                Some("https://rule34video.com/")
-            } else {
-                None
-            };
-            match download_one(&app, task.id, &task.url, &target, referer) {
-                Ok((done, total)) => {
-                    // 后端闭环：下载落盘后立刻入库并按库的导入规则归档。
-                    // 前端下载面板的监听是组件级的，从桥/油猴脚本触发时面板可能没开，
-                    // 不能指望它来 scan。ffprobe 在锁外跑，避免大文件探测时卡住界面。
-                    let rec = crate::media::record_for_file(&target);
-                    let st = app.state::<crate::AppState>().clone();
-                    let Ok(guard) = st.inner_lock() else { return; };
-                    if let Ok(lib) = guard.library.as_ref().ok_or("库未打开") {
-                        let _ = crate::db::update_download(&lib.conn, task.id, "done", 1.0, "", done, total, Some(&target.to_string_lossy()));
-                        match ingest_downloaded(lib, &rec) {
-                            Ok(out) => {
-                                // 文件已被整理进编号夹，任务里的落点跟着更新
-                                let _ = crate::db::update_download(&lib.conn, task.id, "done", 1.0, "", done, total, Some(&out.path));
-                                let _ = app.emit("download-progress", serde_json::json!({
+                out_dir.join(safe_name(&task.url))
+            }
+        } else {
+            PathBuf::from(&task.target_path)
+        };
+        let referer = if task.site.contains("hanime1") || task.site.contains("hembed") {
+            Some("https://hanime1.me/")
+        } else if task.site.contains("rule34video") {
+            Some("https://rule34video.com/")
+        } else {
+            None
+        };
+
+        match download_one(&app, task.id, &task.url, &target, referer) {
+            Ok((done, total)) => {
+                // 后端闭环：下载落盘后立刻入库并按库的导入规则归档
+                let rec = crate::media::record_for_file(&target);
+                let st = app.state::<crate::AppState>().clone();
+                let Ok(guard) = st.inner_lock() else { return };
+                if let Some(lib) = guard.library.as_ref() {
+                    match ingest_downloaded(lib, &rec) {
+                        Ok(out) => {
+                            let _ = crate::db::update_download(
+                                &lib.conn, task.id, "done", 1.0, "", done, total, Some(&out.path),
+                            );
+                            let _ = app.emit(
+                                "download-progress",
+                                serde_json::json!({
                                     "id": task.id, "state": "done", "ingested": true,
                                     "videoId": out.video_id, "folderNo": out.folder_no,
                                     "slotNo": out.slot_no, "hooksApplied": out.hooks_applied,
                                     "file": out.file_name, "path": out.path,
-                                }));
-                                if out.hooks_applied == 0 {
-                                    eprintln!("[downloader] 任务 {} 入库后没有 hook 挂上（标题匹配失败或元数据未登记）", task.id);
-                                }
-                            }
-                            Err(e) => {
-                                eprintln!("[downloader] 任务 {} 入库失败：{e}", task.id);
-                                let _ = app.emit("download-progress", serde_json::json!({
-                                    "id": task.id, "state": "done", "ingested": false, "error": e,
-                                    "path": target.to_string_lossy(),
-                                }));
+                                }),
+                            );
+                            if out.hooks_applied == 0 {
+                                eprintln!(
+                                    "[downloader] 任务 {} 入库后没有 hook 挂上（标题匹配失败或元数据未登记）",
+                                    task.id
+                                );
                             }
                         }
-                    } else {
-                        let _ = app.emit("download-progress", serde_json::json!({
-                            "id": task.id, "state": "done", "path": target.to_string_lossy(),
-                        }));
+                        Err(e) => {
+                            eprintln!("[downloader] 任务 {} 入库失败：{e}", task.id);
+                            let _ = crate::db::update_download(
+                                &lib.conn, task.id, "done", 1.0, "", done, total,
+                                Some(&target.to_string_lossy()),
+                            );
+                            let _ = app.emit(
+                                "download-progress",
+                                serde_json::json!({
+                                    "id": task.id, "state": "done", "ingested": false,
+                                    "error": e, "path": target.to_string_lossy(),
+                                }),
+                            );
+                        }
                     }
-                }
-                Err(e) => {
-                    let st = app.state::<crate::AppState>().clone();
-                let Ok(guard) = st.inner_lock() else { return; };
-                    if let Ok(lib) = guard.library.as_ref().ok_or("库未打开") {
-                        let _ = crate::db::update_download(&lib.conn, task.id, "paused", task.progress, &e, task.bytes_done, task.bytes_total, None);
-                    }
-                    let _ = app.emit("download-progress", serde_json::json!({
-                        "id": task.id, "state": "paused", "error": e,
-                    }));
                 }
             }
-            // 保护：最多处理 max_items 个，避免一次跑太久
-            if max_items > 0 && idle_rounds >= max_items as i32 { break; }
+            Err(e) => {
+                let st = app.state::<crate::AppState>().clone();
+                if let Ok(guard) = st.inner_lock() {
+                    if let Some(lib) = guard.library.as_ref() {
+                        let _ = crate::db::update_download(
+                            &lib.conn, task.id, "paused", task.progress, &e,
+                            task.bytes_done, task.bytes_total, None,
+                        );
+                    }
+                }
+                let _ = app.emit(
+                    "download-progress",
+                    serde_json::json!({"id": task.id, "state": "paused", "error": e}),
+                );
+            }
         }
-    });
+    }
 }
 
 #[cfg(test)]

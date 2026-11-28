@@ -234,7 +234,13 @@ pub(crate) fn prune_empty_auto(conn: &Connection, collection_id: i64) -> Result<
     Ok(())
 }
 
-const DOWNLOAD_COLUMNS: &str = "id, url, title, site, state, progress, target_path, tags, created_at, updated_at, error, bytes_done, bytes_total";
+const DOWNLOAD_COLUMNS: &str = "id, url, title, site, state, progress, target_path, tags, created_at, updated_at, error, bytes_done, bytes_total,
+    COALESCE(
+      (SELECT vc.path FROM video_covers vc JOIN videos v ON v.id = vc.video_id
+        WHERE v.path = download_tasks.target_path LIMIT 1),
+      (SELECT v.contact_sheet FROM videos v
+        WHERE v.path = download_tasks.target_path AND v.contact_sheet IS NOT NULL AND v.contact_sheet <> '')
+    ) AS cover";
 
 pub(crate) fn map_download(row: &Row<'_>) -> rusqlite::Result<DownloadTask> {
     Ok(DownloadTask {
@@ -251,6 +257,7 @@ pub(crate) fn map_download(row: &Row<'_>) -> rusqlite::Result<DownloadTask> {
         error: row.get(10)?,
         bytes_done: row.get(11)?,
         bytes_total: row.get(12)?,
+        cover: row.get(13).unwrap_or_default(),
     })
 }
 

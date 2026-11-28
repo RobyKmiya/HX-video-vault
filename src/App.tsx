@@ -1192,7 +1192,7 @@ export default function App() {
           }} />
             : dedupeOpen ? <DedupePanel onClose={() => setDedupeOpen(false)}
                 onChanged={() => { void refreshMeta(); void loadVideos(true); }} notify={notify} />
-            : downloadOpen ? <DownloadPanel tags={tags} onClose={() => setDownloadOpen(false)}
+            : downloadOpen ? <DownloadPanel tags={tags} previews={settings.download_previews !== false} onClose={() => setDownloadOpen(false)}
                 onImported={() => { void refreshMeta(); void loadVideos(true); }} notify={notify} />
             : editOpen ? <EditPanel prefill={editPrefill}
                 onClose={() => { setEditOpen(false); setEditPrefill(null); }}

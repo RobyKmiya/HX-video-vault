@@ -173,6 +173,7 @@ export function SettingsModal({
           <div className="field setting-checks">
             <label><input type="checkbox" checked={!!draft.immersive_default} onChange={(e) => setDraft((d) => ({ ...d, immersive_default: e.target.checked }))} />播放默认无边框沉浸</label>
             <label><input type="checkbox" checked={draft.show_card_info !== false} onChange={(e) => setDraft((d) => ({ ...d, show_card_info: e.target.checked }))} />卡片显示文件名与信息</label>
+            <label><input type="checkbox" checked={draft.download_previews !== false} onChange={(e) => setDraft((d) => ({ ...d, download_previews: e.target.checked }))} />下载器显示图片预览（海报/封面，关掉更省流量）</label>
           </div>
           <div className="field keymap-field">
             <label>快捷键（默认全部未绑定，点右侧录制）</label>
