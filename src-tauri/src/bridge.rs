@@ -112,6 +112,10 @@ fn handle(mut stream: TcpStream, state: &AppState) -> std::io::Result<()> {
                     let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("").to_string();
                     let title = v.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string();
                     let tags = v.get("tags").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    // 出处处以作品页为准：油猴脚本「下载视频」传的是带过期令牌的 CDN 直链，
+                    // 拿它当 source_url 会导致查重失效、出处过期。page_url 缺省回落到 url。
+                    let page_url = v.get("page_url").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                    let page_url = if page_url.is_empty() { url.clone() } else { page_url };
                     if url.is_empty() {
                         (400, r#"{"ok":false,"error":"url 不能为空"}"#.into())
                     } else {
@@ -128,16 +132,20 @@ fn handle(mut stream: TcpStream, state: &AppState) -> std::io::Result<()> {
                                         let author = rep.author.clone();
                                         let site = rep.site.clone();
                                         let note = rep.note.clone();
-                                        let hook_url = url.clone();
+                                        let hook_url = page_url.clone();
                                         let hook_title = t.clone();
+                                        let from_direct = crate::downloader::is_direct_media(&url);
                                         let queued = crate::with_library(&st, |lib| {
-                                            // 先登记元数据，再入队；同一 URL 覆盖更新（修正旧的错误 hook）
-                                            let (_, existing) = crate::db::submit_hook(
-                                                &lib.conn, &hook_url, &hook_title, &author, &site, &tags_joined, &note,
-                                            )?;
-                                            // 同一个作品页已经在库里：不重复下载，只刷新元数据
-                                            if let Some(vid) = existing {
-                                                return Ok((vid, false));
+                                            // 同一个作品页已经在库里：不重复下载（直链每次令牌都变，只能按作品页查重）
+                                            if let Some(v) = crate::db::find_by_url(&lib.conn, &hook_url)? {
+                                                return Ok((v.id, false));
+                                            }
+                                            // 只有「作品页链接」才用解析结果登记元数据；
+                                            // 直链下载的元数据由脚本先前的 /hook 提交，别让空作者/空标签把它覆盖了
+                                            if !from_direct {
+                                                let _ = crate::db::submit_hook(
+                                                    &lib.conn, &hook_url, &hook_title, &author, &site, &tags_joined, &note,
+                                                );
                                             }
                                             let id = crate::db::create_download(&lib.conn, &best_url, &t, &site, "", &tags)?;
                                             Ok((id, true))

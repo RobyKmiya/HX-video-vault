@@ -211,16 +211,19 @@ Shift 连选区间、Ctrl 单击切换、**空白处拖拽框选**（拖到边�
 27. **curl 不读 Windows 系统代理，双击启动下载必失败**（1.2.9 修）：`curl.exe` 只认 `http_proxy/https_proxy` 环境变量，不认 WinINET 注册表设置。管理员浏览器能打开 hanime 是因为浏览器走系统代理 `127.0.0.1:30808`，而影匣从桌面快捷方式启动时环境里没有这两个变量 → 解析/下载全超时，且表现为「点了没反应」。修法：新增 `src-tauri/src/netproxy.rs`，用 `RegGetValueW`（`Win32_System_Registry`）读 `HKCU\...\Internet Settings` 的 `ProxyEnable/ProxyServer`，规范化后给所有 curl 调用加 `--proxy`；顺序＝`VIDEO_VAULT_PROXY`（`none` 强制直连）→ 系统代理 → 环境变量。**只对 curl 子进程生效，不改进程环境变量**——否则 WebView2 会把 `127.0.0.1` 内置页面也丢给代理，界面直接 `ERR_CONNECTION_REFUSED`（1.2.8 手工注入代理时踩过）。
 
 28. **重复贴同一链接会堆任务、重下会留重复文件**（1.2.9 修）：`create_download` 原来纯 INSERT，同一 URL 贴三次队列就三条；`upsert_video` 按 path 去重，而重下时文件先落 `downloads/`（新 path）→ 多一条「空壳行」，旧行被整理进编号夹后就成了孤儿文件。修法三层：入队前用作品页 `source_url` 查库（`find_by_url`，命中直接回「已在库中：xx（N 号夹 第 M 条）」不入队）；`create_download` 同 URL 复用行（`done` 的重置回 `queued`）；队列启动时 `prune_duplicate_downloads` 每 URL 只留最新一条，面板加「清空已完成」。另外 `submit_hook` 改成**幂等覆盖**：同一链接重复提交时先把旧 note 尾巴与 `category='网页'` 标签撤掉、再用新数据挂回同一条视频，**不再先清空再等下次扫描**（旧写法会让「已入库」的条目出现元数据空窗，实测把 409438 的出处/作者/标签抹掉过）。
----
+29. **油猴脚本「下载视频」只传 CDN 直链会把过期令牌写成出处**（1.2.10 修）：hanime 直链形如 `vdownload.hembed.com/{id}-1080p.mp4?secure=令牌,过期戳`，脚本原先 `POST /download {url: 直链}`，桥把 `url` 同时当作品页写进 `web_hooks` → `source_url` 变成几小时后就失效的 CDN 链接，`find_by_url` 查重永远匹配不上，重复下载还会生成两条 hook 抢着挂同一条视频。修法：`/download` 新增可选 `page_url`（缺省回落到 `url`），查重与 `submit_hook` 都用它；并加 `is_direct_media` 判定——直链下载不再用解析结果覆盖元数据（作者/标签由脚本先前的 `/hook` 提供），避免空作者把已有 hook 冲掉。---
 
 ## 6.5 网页入库（油猴脚本）
 
-1. 装 Tampermonkey / Violentmonkey；
-2. 导入 `D://VideoVault//tools//userscript//yingxia-import.user.js`（油猴面板 → 添加新脚本 → 粘贴全文）；
+1. 装 Tampermonkey / Violentmonkey（Edge 扩展商店搜「篡改猴」）；
+2. **从 GitHub 直装**（推荐，脚本头部带 `@updateURL`，以后仓库更新会自动升级）：
+   `https://raw.githubusercontent.com/RobyKmiya/HX-video-vault/master/tools/userscript/yingxia-import.user.js`
+   本地改脚本就用仓库里的 `tools/userscript/yingxia-import.user.js`（油猴面板 → 添加新脚本 → 粘贴全文）；
+   安装说明与接口表见 `tools/userscript/README.md`；
 3. 打开影匣（本地桥只随影匣启动，端口 `127.0.0.1:17890`）；
 4. 在任意带视频的页面右下角点「影匣」：自动抓标题/作者/出处，可填标签与备注；
    - **记入影匣** → 元数据先存进 `web_hooks`，等文件入库后按标题自动挂上（标签、备注、原链接、原作者）；
-   - **下载视频** → 用浏览器下载直链（m3u8/blob 会提示抓不到），落盘后开影匣「扫描库」即入库并挂元数据；
+   - **下载视频** → hanime1 直接 `POST /download` 交给影匣下最高画质（带 `page_url`，出处记作品页而不是过期直链）；其他站点走浏览器下载直链（m3u8/blob 会提示抓不到），落盘后开影匣「扫描库」即入库并挂元数据；
    - **查重** → 同一出处已在库里会直接告诉你第几号夹第几条。
 5. 桥端口被占时影匣不会报错，脚本面板会显示「未连上影匣」，可在面板底部「桥地址」改端口。
 
@@ -262,6 +265,7 @@ Shift 连选区间、Ctrl 单击切换、**空白处拖拽框选**（拖到边�
 | 0.1.24 | 文件编辑/排序重构/16:9 网格（T-VV18） |
 | 0.1.25 | 最近入库视图 + 网格窗口化 + 进视口才抽帧 + v6 路径规范化去重；**库根收敛到 `F:\Hthings\Supervideo`** |
 | 0.1.26 | 画匣特性迁移：真无边框沉浸 / 播放器右键菜单 / 侧栏可拖宽 / 老板键 / 手势槽位 / Toast 分级；修 React #310 白屏 |
+| 1.2.10 | **Edge 油猴脚本上 GitHub 并同步**：脚本升 **0.2.0**，头部加 `@updateURL`/`@downloadURL` 指向仓库 master raw（篡改猴自动升级）、`@homepageURL`/`@supportURL`；hanime 标签改读 `meta[name=keywords]`（不再抓 `search?genre=` 的 300+ 导航栏目）；「下载视频」改带 `page_url`，桥 `/download` 支持 `page_url` 并以作品页查重、**直链下载不再把过期 CDN 令牌当出处**；下载前先本地查重；Release 产物同时附 `yingxia-import.user.js`；新增 `tools/userscript/README.md`（安装/用法/接口表/限制）。坑 29 |
 | 1.2.9 | **下载器实装（丢链接 → 自动下载 → 入库打标 → 收进编号夹）**：`netproxy` 自动读 Windows 系统代理（curl 不读 WinINET，双击启动不再必失败；代理只给 curl 子进程，避免 WebView2 走代理）；GUI 与油猴桥统一 `enqueue_download`（作品页查重 → 写 hook → 入队）；`create_download` 同 URL 去重 + 启动时 `prune_duplicate_downloads` + 面板「清空已完成」；`ingest_downloaded` 复用 `upsert_video`/`apply_pending_hooks`/`organize_numbered`（每夹 200、`import_seq` 身份证、`folder_no/slot_no` 回填）；`submit_hook` 改幂等覆盖。实测 154607 全链（无代理环境变量）：解析 3 画质 → 下载 47MB → 入库 id 5631 → **10 号夹 第 116 条**，`source_url/author/site/note/tag_text` 全挂上（20 个标签，含手填）；重复贴 409438 不再入队。坑 24 更正、27～28 |
 | 1.2.8 | **链接下载元数据闭环**：贴链接下载后自动写 `web_hooks`（原链接/作者/站点/标签/备注）+ 后端下载完成即入库并挂元数据（不再依赖下载面板是否打开）；修 hanime 标签用 `meta keywords`（去掉站点导航栏目与 `&nbsp;`）；桥解析失败留 eprintln 日志。实测 409438 下载→入库→`source_url`/`source_author`/`tag_text` 全挂上。坑 24～26 |
 | 1.2.7 | **hanime 解析器按真实页面重写**（管理员浏览器抓包实测）：`downloader.rs` 与油猴脚本同步改；13:40 装机。17:08 统一收尾：版本号提交 `af94cd0`、push master、打 v1.2.7 tag 走 GitHub Actions 云端 Release。首发 run `46129131771` 构建成功但发布步骤因工作流缺 `contents: write` 权限失败（17:17）；`8c8f95f` 补权限后把 v1.2.7 tag force-move 到修复提交，run `46131603070` **构建+发布均成功**（17:49:14 Release v1.2.7 已发布，asset `_1.2.7_x64-setup.exe` / label `影匣_1.2.7_x64-setup.exe` / 3,753,079 B / sha256 `f3036a0d…a99e811aa48a`；云端产物中文前缀被剥掉但下载链接正常） |

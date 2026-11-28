@@ -43,7 +43,7 @@ fn site_of(url: &str) -> String {
 }
 
 /// URL 本身是不是直链媒体（.mp4/.webm/.m3u8…）：是就别当网页抓，直接下。
-fn is_direct_media(url: &str) -> bool {
+pub fn is_direct_media(url: &str) -> bool {
     let path = url.split('?').next().unwrap_or("").to_ascii_lowercase();
     const EXTS: &[&str] = &[
         "mp4", "webm", "mkv", "m4v", "mov", "avi", "flv", "ts", "m3u8",

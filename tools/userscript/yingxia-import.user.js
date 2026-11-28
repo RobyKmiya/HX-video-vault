@@ -1,9 +1,13 @@
 // ==UserScript==
 // @name         影匣 · 网页视频入库
 // @namespace    video-vault.local
-// @version      0.1.1
+// @version      0.2.0
 // @description  在任意带视频的网页上抓标题/作者/出处，记进影匣并可直接下载；标签、备注、防重复与本地库互通
 // @author       workbuddy
+// @homepageURL  https://github.com/RobyKmiya/HX-video-vault
+// @supportURL   https://github.com/RobyKmiya/HX-video-vault/issues
+// @updateURL    https://raw.githubusercontent.com/RobyKmiya/HX-video-vault/master/tools/userscript/yingxia-import.user.js
+// @downloadURL  https://raw.githubusercontent.com/RobyKmiya/HX-video-vault/master/tools/userscript/yingxia-import.user.js
 // @match        *://*/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_download
@@ -57,7 +61,11 @@
       let s = txt(t).replace(/\s*\(\d+\)\s*$/, "").replace(/^#\s*/, "").trim();
       if (s && s.length <= 30) out.add(s);
     };
-    document.querySelectorAll('a[href*="search?genre="]').forEach((a) => push(a.textContent));
+    // 站点权威标签：meta[name=keywords]（原神, 胡桃, 4K…）。
+    // 别再抓 search?genre= —— 那 300+ 个链接大半是站点导航栏目（裏番/泡麵番/3DCG…），
+    // 会把作品标签冲成噪音（1.2.9 起影匣服务端也是这个口径）。
+    const kw = meta("keywords");
+    if (kw) kw.split(/[,，、]/).forEach(push);
     document.querySelectorAll('a[href*="search?tags"]').forEach((a) => push(a.textContent));
     document.querySelectorAll('a[href*="search?query="]').forEach((a) => {
       const t = txt(a.textContent);
@@ -308,6 +316,12 @@
   }
 
   async function onDownload() {
+    // 已在库里就不再重复下载（直链每次令牌都变，只能按作品页判断）
+    if (state.found) {
+      setTip(`这条已经在库里（${state.found.file_name}），不重复下载`, "ok");
+      setStatus("已入库", "ok");
+      return;
+    }
     // hanime1：直链要带 Referer，且 mp4 是 JS 加载的——优先从 DOM 拿直链交给影匣，
     // 拿不到再回退到服务器端解析下载页。
     if (isHanime) {
@@ -319,7 +333,10 @@
       if (direct && !/\.m3u8(\?|$)/i.test(direct)) {
         setTip("已拿到视频直链，交给影匣下载…");
         try {
-          const r = await api("POST", "/download", { url: direct, title: p.title, tags: p.tags }, 15000);
+          // page_url 让影匣把「作品页」当出处（直链令牌会过期，不能当来源）
+          const r = await api("POST", "/download", {
+            url: direct, page_url: location.href, title: p.title, tags: p.tags,
+          }, 15000);
           if (!r.ok) throw new Error(r.error || "影匣没能接单");
           setTip("已交给影匣：进度在影匣「下载」面板看；下完自动入库并挂标签", "ok");
           setStatus("影匣后台下载中", "ok");
@@ -329,7 +346,7 @@
       setTip(direct ? "页面拿到的是 m3u8/blob，改让影匣解析下载页…" : "页面里没拿到直链，改让影匣解析下载页…");
       try {
         const r = await api("POST", "/download", {
-          url: location.href, title: p.title, tags: p.tags,
+          url: location.href, page_url: location.href, title: p.title, tags: p.tags,
         }, 45000);
         if (!r.ok) throw new Error(r.error || "影匣没能接单");
         setTip("已交给影匣：后台解析最高画质并下载，进度在影匣「下载」面板看；下完自动入库并挂标签", "ok");
