@@ -9,11 +9,13 @@
 //!   POST /hook  {url,title,author,site,tags,note}
 //!                              → 记下元数据，等文件入库后自动挂上
 //!   GET  /stats                → 库概览，脚本面板上显示
+//!   GET  /window?action=hide|show|toggle
+//!                              → 显隐主窗（静默启动/自动化，不给屏幕留痕）
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 use crate::AppState;
 
@@ -205,6 +207,40 @@ fn handle(mut stream: TcpStream, state: &AppState) -> std::io::Result<()> {
             }
             Err(e) => (400, format!(r#"{{"ok":false,"error":{}}}"#, json_str(&e.to_string()))),
         },
+        // 主窗显隐：自动化/静默场景用，避免屏幕上突然出现影匣（隐私）
+        ("GET", "/window") | ("POST", "/window") => {
+            let mut action = query_param(&path, "action").unwrap_or_default();
+            if action.is_empty() {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
+                    action = v.get("action").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                }
+            }
+            match APP.get().and_then(|app| app.get_webview_window("main")) {
+                Some(window) => {
+                    let ok = match action.as_str() {
+                        "show" => window.show().is_ok(),
+                        "toggle" => {
+                            if window.is_visible().unwrap_or(false) {
+                                window.hide().is_ok()
+                            } else {
+                                window.show().is_ok()
+                            }
+                        }
+                        // 默认隐藏：宁可多藏一次，也不要意外露出来
+                        _ => window.hide().is_ok(),
+                    };
+                    (
+                        200,
+                        format!(
+                            r#"{{"ok":{},"visible":{}}}"#,
+                            ok,
+                            window.is_visible().unwrap_or(false)
+                        ),
+                    )
+                }
+                None => (500, r#"{"ok":false,"error":"主窗口不存在"}"#.into()),
+            }
+        }
         _ => (404, r#"{"ok":false,"error":"not found"}"#.into()),
     };
 

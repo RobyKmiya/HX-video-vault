@@ -16,17 +16,28 @@ function qualityRank(q?: string) {
   }
 }
 
-/** 默认选中「最高画质」的那条；都认不出就取第一个视频候选 */
-function pickBestIndex(candidates: { kind: string; quality?: string }[]) {
+/** 候选是不是「同一部片的多个画质」：文件名全一样（只是画质不同） */
+function isQualityVariants(candidates: { kind: string; name: string }[]) {
+  const videos = candidates.filter((c) => c.kind === "video");
+  if (videos.length < 2) return false;
+  const names = new Set(videos.map((c) => c.name.trim().toLowerCase()));
+  return names.size === 1;
+}
+
+/**
+ * 默认选中：同名多画质时选最高画质；其它情况（不同文件/剧集）选第一个视频候选。
+ * 只在「同名多画质」里按画质挑，避免剧集列表里把某一集当成「最高画质」。
+ */
+function pickBestIndex(candidates: { kind: string; name: string; quality?: string }[]) {
+  const variants = isQualityVariants(candidates);
   let best = -1;
   let bestRank = -1;
   candidates.forEach((c, i) => {
     if (c.kind !== "video") return;
-    const r = qualityRank(c.quality);
-    if (r > bestRank) { bestRank = r; best = i; }
+    const r = variants ? qualityRank(c.quality) : 0;
+    if (best < 0 || r > bestRank) { best = i; bestRank = r; }
   });
-  if (best >= 0) return best;
-  return candidates.findIndex((c) => c.kind === "video");
+  return best;
 }
 
 interface Props {
@@ -123,7 +134,9 @@ export function DownloadPanel({ tags, onClose, onImported, notify }: Props) {
     } catch (e) { notify(String(e)); }
   };
 
-  const bestIndex = pickBestIndex(report?.candidates ?? []);
+  const candidates = report?.candidates ?? [];
+  const variants = isQualityVariants(candidates);
+  const bestIndex = pickBestIndex(candidates);
   const pickedQuality = report
     ? [...picked].map((i) => report.candidates[i]?.quality || "").find(Boolean) || ""
     : "";
@@ -176,19 +189,31 @@ export function DownloadPanel({ tags, onClose, onImported, notify }: Props) {
               <Icon name="down" size={15} />下载勾选的 {picked.size} 项{pickedQuality ? `（${pickedQuality}）` : ""}
             </button>
           </div>
-          {report.candidates.length > 1 && (
+          {variants && (
             <p className="hint" style={{ marginTop: 0 }}>
               同一部片的不同画质只能选一个，默认已选最高画质；文件名相同，靠画质标签区分。
             </p>
           )}
           <div className="candidate-list">
-            {report.candidates.map((c, i) => (
+            {candidates.map((c, i) => (
               <label key={`${c.url}-${i}`} className={`candidate-row${picked.has(i) ? " picked" : ""}`}>
-                <input type="radio" name="vv-quality" checked={picked.has(i)} onChange={() => setPicked(new Set([i]))} />
+                <input
+                  type={variants ? "radio" : "checkbox"}
+                  name={variants ? "vv-quality" : undefined}
+                  checked={picked.has(i)}
+                  onChange={() => setPicked((prev) => {
+                    if (variants) return new Set([i]);
+                    const next = new Set(prev);
+                    if (next.has(i)) next.delete(i); else next.add(i);
+                    return next;
+                  })}
+                />
                 <span className={`candidate-kind ${c.kind}`}>{c.kind === "video" ? "视频" : c.kind === "image" ? "图片" : "压缩包"}</span>
                 {c.quality ? <span className="candidate-quality">{c.quality}</span> : null}
                 <span className="truncate" title={c.url}>{c.name}</span>
-                {i === bestIndex && report.candidates.length > 1 ? <span className="candidate-best">最高画质</span> : null}
+                {i === bestIndex && variants ? (
+                  <span className="candidate-best">{c.quality ? "最高画质" : "默认选中"}</span>
+                ) : null}
               </label>
             ))}
             {report.candidates.length === 0 && (

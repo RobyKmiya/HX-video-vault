@@ -213,6 +213,15 @@ Shift 连选区间、Ctrl 单击切换、**空白处拖拽框选**（拖到边�
 28. **重复贴同一链接会堆任务、重下会留重复文件**（1.2.9 修）：`create_download` 原来纯 INSERT，同一 URL 贴三次队列就三条；`upsert_video` 按 path 去重，而重下时文件先落 `downloads/`（新 path）→ 多一条「空壳行」，旧行被整理进编号夹后就成了孤儿文件。修法三层：入队前用作品页 `source_url` 查库（`find_by_url`，命中直接回「已在库中：xx（N 号夹 第 M 条）」不入队）；`create_download` 同 URL 复用行（`done` 的重置回 `queued`）；队列启动时 `prune_duplicate_downloads` 每 URL 只留最新一条，面板加「清空已完成」。另外 `submit_hook` 改成**幂等覆盖**：同一链接重复提交时先把旧 note 尾巴与 `category='网页'` 标签撤掉、再用新数据挂回同一条视频，**不再先清空再等下次扫描**（旧写法会让「已入库」的条目出现元数据空窗，实测把 409438 的出处/作者/标签抹掉过）。
 29. **油猴脚本「下载视频」只传 CDN 直链会把过期令牌写成出处**（1.2.10 修）：hanime 直链形如 `vdownload.hembed.com/{id}-1080p.mp4?secure=令牌,过期戳`，脚本原先 `POST /download {url: 直链}`，桥把 `url` 同时当作品页写进 `web_hooks` → `source_url` 变成几小时后就失效的 CDN 链接，`find_by_url` 查重永远匹配不上，重复下载还会生成两条 hook 抢着挂同一条视频。修法：`/download` 新增可选 `page_url`（缺省回落到 `url`），查重与 `submit_hook` 都用它；并加 `is_direct_media` 判定——直链下载不再用解析结果覆盖元数据（作者/标签由脚本先前的 `/hook` 提供），避免空作者把已有 hook 冲掉。---
 
+## 6.4 静默启动（隐私）
+
+- 自动化/Agent 启动影匣**一律加 `--silent`**，窗口不会出现（管理员明确要求，屏幕留痕会泄露隐私）：
+  `"C://Users//Administrator//AppData//Local//影匣//video-vault.exe" --silent`
+- 普通双击快捷方式仍是可见启动（`tauri.conf.json` 里窗口 `visible:false`，setup 里非静默时才 `show`）。
+- 临时藏/唤窗：`curl "http://127.0.0.1:17890/window?action=hide"`（`show` / `toggle`）。默认动作是 hide。
+- 单实例：第二个实例带 `--silent` 时不会把已有窗口叫到前台。
+- 验收现状不要截图，用 `/ping`、`/stats`、数据库只读查询确认。
+
 ## 6.5 网页入库（油猴脚本）
 
 1. 装 Tampermonkey / Violentmonkey（Edge 扩展商店搜「篡改猴」）；
@@ -265,6 +274,7 @@ Shift 连选区间、Ctrl 单击切换、**空白处拖拽框选**（拖到边�
 | 0.1.24 | 文件编辑/排序重构/16:9 网格（T-VV18） |
 | 0.1.25 | 最近入库视图 + 网格窗口化 + 进视口才抽帧 + v6 路径规范化去重；**库根收敛到 `F:\Hthings\Supervideo`** |
 | 0.1.26 | 画匣特性迁移：真无边框沉浸 / 播放器右键菜单 / 侧栏可拖宽 / 老板键 / 手势槽位 / Toast 分级；修 React #310 白屏 |
+| 1.2.12 | **静默启动 + 显隐端点**：窗口配置改 `visible:false`，普通启动在 setup 里显式 `show()`，`--silent`/`--hidden` 启动则**全程不显示**（桥/下载/导出守护照常）；单实例冲突时静默启动**不会**把已在跑的窗口叫到前台（`focus_existing` 跳过）。桥新增 `GET/POST /window?action=hide|show|toggle`，供自动化藏窗/唤出。另修：候选「最高画质」标注只在**同名多画质**时出现，不同文件（剧集列表）显示「默认选中」，避免误标。**管理员要求：以后 Agent 启动影匣一律静默，不得弹窗（隐私）** |
 | 1.2.11 | **候选画质可见 + 默认最高画质**：`MediaCandidate` 加 `quality` 字段（2160p/1440p/1080p/720p/480p，`downloader::quality_of` 只看文件名、**不看 `?token=`**——实测令牌 `14kBIe…` 会把 480p 误判成 4K）；hanime 作品页没 2160p 时再抓下载页取并集，并按画质去重（同一画质有 vdownload-7/8 多镜像）。解析 note 改「找到 N 个画质 · 最高 720p（已默认勾选）」。面板候选从多选改**单选**（同名多画质只能选一个，避免覆盖），每行显示画质徽标、最高那条标「最高画质」，默认按画质取最高，按钮显示所选画质。真机自检 110652（该片真实最高就是 720p）通过；67 测全绿 + 1 个默认跳过的真机解析自检 |
 | 1.2.10 | **Edge 油猴脚本上 GitHub 并同步**：脚本升 **0.2.0**，头部加 `@updateURL`/`@downloadURL` 指向仓库 master raw（篡改猴自动升级）、`@homepageURL`/`@supportURL`；hanime 标签改读 `meta[name=keywords]`（不再抓 `search?genre=` 的 300+ 导航栏目）；「下载视频」改带 `page_url`，桥 `/download` 支持 `page_url` 并以作品页查重、**直链下载不再把过期 CDN 令牌当出处**；下载前先本地查重；Release 产物同时附 `yingxia-import.user.js`；新增 `tools/userscript/README.md`（安装/用法/接口表/限制）。坑 29 |
 | 1.2.9 | **下载器实装（丢链接 → 自动下载 → 入库打标 → 收进编号夹）**：`netproxy` 自动读 Windows 系统代理（curl 不读 WinINET，双击启动不再必失败；代理只给 curl 子进程，避免 WebView2 走代理）；GUI 与油猴桥统一 `enqueue_download`（作品页查重 → 写 hook → 入队）；`create_download` 同 URL 去重 + 启动时 `prune_duplicate_downloads` + 面板「清空已完成」；`ingest_downloaded` 复用 `upsert_video`/`apply_pending_hooks`/`organize_numbered`（每夹 200、`import_seq` 身份证、`folder_no/slot_no` 回填）；`submit_hook` 改幂等覆盖。实测 154607 全链（无代理环境变量）：解析 3 画质 → 下载 47MB → 入库 id 5631 → **10 号夹 第 116 条**，`source_url/author/site/note/tag_text` 全挂上（20 个标签，含手填）；重复贴 409438 不再入队。坑 24 更正、27～28 |

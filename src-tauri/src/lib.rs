@@ -261,11 +261,17 @@ mod single_instance {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // 静默启动：`影匣.exe --silent`（或 --hidden）只起后台（桥/下载/导出守护），
+    // 不显示主窗。窗口默认 visible:false，普通启动在 setup 里显式 show。
+    let silent = std::env::args().any(|a| a == "--silent" || a == "--hidden");
     // 单实例守卫必须在建窗口之前：第二个实例连 Tauri 都不初始化，直接退出。
     #[cfg(windows)]
     {
         if !single_instance::claim() {
-            single_instance::focus_existing();
+            // 静默启动的第二个实例绝不能把已在跑的窗口叫到前台（那是隐私泄露）
+            if !silent {
+                single_instance::focus_existing();
+            }
             std::process::exit(0);
         }
     }
@@ -293,9 +299,16 @@ pub fn run() {
                 })
                 .build(),
         )
-        .setup(|app| {
+        .setup(move |app| {
             let state = AppState::new(app.handle());
             app.manage(state);
+            // 窗口配置是 visible:false（静默启动不闪一下）；普通启动在这里显式显示
+            if !silent {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            }
             // 浏览器油猴脚本用的本地桥（只监听 127.0.0.1，端口占用就静默放弃）
             if let Some(st) = app.try_state::<AppState>() {
                 crate::bridge::spawn(app.handle().clone(), st.inner().clone());
