@@ -674,7 +674,7 @@ fn single_stream(
 ) -> Result<(i64, i64), String> {
     let curl = find_curl().ok_or("未找到 curl")?;
     let mut last_err = String::new();
-    for attempt in 0..2 {
+    for attempt in 0..4 {
         let mut args: Vec<String> = vec![
             "-sSL".into(),
             "--fail".into(),
@@ -753,7 +753,7 @@ fn single_stream(
         let status = child.wait().map_err(|e| e.to_string())?;
         if !status.success() {
             last_err = "网络中断（分片保留，联网后可续传）".into();
-            if attempt == 0 {
+            if attempt < 3 {
                 continue;
             }
             let _ = app.emit(
@@ -861,7 +861,7 @@ fn multi_segment(
     };
 
     let mut last_err = String::new();
-    'attempt: for attempt in 0..2 {
+    'attempt: for attempt in 0..4 {
         // 起各段的 curl（已有进度的段从断点续）
         let mut children: Vec<(std::process::Child, PathBuf, usize)> = Vec::new();
         for (i, (start0, end)) in spans.iter().enumerate() {
@@ -971,7 +971,7 @@ fn multi_segment(
             }
             if any_fail {
                 last_err = "网络中断（分段保留，重试续传）".into();
-                if attempt == 0 {
+                if attempt < 3 {
                     continue 'attempt;
                 }
                 let _ = app.emit(
@@ -980,22 +980,30 @@ fn multi_segment(
                 );
                 return Err(last_err);
             }
-            if last_err == "下载停滞 45 秒" && attempt == 0 {
+            if last_err == "下载停滞 45 秒" && attempt < 3 {
                 continue 'attempt;
             }
         }
 
-        // 校验每段长度
-        for (i, (start0, end)) in spans.iter().enumerate() {
-            let sp = seg_path(i);
-            let have = if sp.is_file() {
-                fs::metadata(&sp).map(|m| m.len() as i64).unwrap_or(0)
-            } else {
-                0
-            };
-            if have != end - start0 {
-                last_err = "分段长度校验失败".into();
-                if attempt == 0 {
+        // 校验每段长度：不匹配的段（缺失/超长/被写坏）**直接删掉**，
+        // 下一轮 attempt 会从该段现有长度重新续传——原样重试必然再败（1.4.4 修）。
+        {
+            let mut bad = 0usize;
+            for (i, (start0, end)) in spans.iter().enumerate() {
+                let sp = seg_path(i);
+                let have = if sp.is_file() {
+                    fs::metadata(&sp).map(|m| m.len() as i64).unwrap_or(0)
+                } else {
+                    0
+                };
+                if have != end - start0 {
+                    let _ = fs::remove_file(&sp);
+                    bad += 1;
+                }
+            }
+            if bad > 0 {
+                last_err = format!("分段长度校验失败（已清 {bad} 段重新续传）");
+                if attempt < 3 {
                     continue 'attempt;
                 }
                 let _ = app.emit(
@@ -1082,7 +1090,9 @@ pub fn merge_tag_text(parsed: &[String], extra: &str) -> String {
     for raw in parsed
         .iter()
         .map(|s| s.as_str())
-        .chain(extra.split(['，', ',', '、', ' ', ';', '；']))
+        // 分隔表**没有空格**：多词 tag（"big breasts"）会被拆成碎词没法搜（1.4.0 引入、
+        // 1.4.4 重新落地——之前的补丁脚本把它覆盖丢了，导致整批 hook/tag 全是碎词）
+        .chain(extra.split(['，', ',', '、', ';', '；']))
     {
         let name = raw.trim();
         if !name.is_empty() && !all.iter().any(|x| x == name) {
@@ -1180,7 +1190,22 @@ pub fn ingest_downloaded(
     // 权威元数据**直接落行**：tag 原文/原链接/作者/备注都来自任务与作品页 hook 的精确
     // 匹配（按 page_url），不再走「文件名模糊匹配」——那条链路一断就是无标签条目，
     // 还会把 A 作品的作者挂到 B 作品上（1.3.x 的 Sparkle 出处挂错就是这么来的）。
-    let merged_tags = merge_tag_text(&[], &meta.tags);
+    // 入库范式（管理员 2026-11-29）：**备注只留来源链接，作者并进 tag**，
+    // 所有 tag 进 tag_text —— 详情页/搜索才干净可用。
+    let merged_tags = {
+        let mut base = merge_tag_text(&[], &meta.tags);
+        if !meta.author.trim().is_empty()
+            && !base.split(',').any(|t| t == meta.author.trim())
+        {
+            base = if base.is_empty() {
+                meta.author.trim().to_string()
+            } else {
+                format!("{base},{}", meta.author.trim())
+            };
+        }
+        base
+    };
+    let note_value = if meta.page_url.is_empty() { meta.note.clone() } else { meta.page_url.clone() };
     let site_host = meta
         .page_url
         .split("://")
@@ -1190,8 +1215,8 @@ pub fn ingest_downloaded(
         .to_string();
     let _ = lib.conn.execute(
         "UPDATE videos SET tag_text=?2, source_url=?3, source_author=?4,
-            note=CASE WHEN ?5<>'' THEN ?5 ELSE note END, source_site=?6 WHERE id=?1",
-        rusqlite::params![video_id, merged_tags, meta.page_url, meta.author, meta.note, site_host],
+            note=?5, source_site=?6 WHERE id=?1",
+        rusqlite::params![video_id, merged_tags, meta.page_url, meta.author, note_value, site_host],
     );
     // 挂完就把对应 hook 标成已应用，防止它以后再按标题飘到别的文件上
     if !meta.page_url.is_empty() {
