@@ -785,6 +785,8 @@ fn rename_or_copy(from: &Path, to: &Path) -> Result<(), String> {
 }
 
 /// 进度落库 + 推事件（工人/分段共用）。
+/// 进度节流：每任务最少间隔 1.5s 才落库+发事件（多并行时几十条 curl 一起轮询，
+/// 600ms×N 工人的事件洪流会把面板刷到点不动——管理员 2026-11-29 改 6 并行「卡死」）。
 fn report_progress(
     app: &AppHandle,
     task_id: i64,
@@ -793,6 +795,24 @@ fn report_progress(
     progress: f64,
     speed: i64,
 ) {
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicU64;
+    // task_id -> (上次发射的 unix_ms)。用原子 u64 对数组下标取模即可，免锁表。
+    static LAST: [AtomicU64; 64] = {
+        #[allow(clippy::declare_interior_mutable_const)]
+        const Z: AtomicU64 = AtomicU64::new(0);
+        [Z; 64]
+    };
+    let slot = (task_id as usize) % 64;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let last = LAST[slot].load(Ordering::Relaxed);
+    if now_ms.saturating_sub(last) < 1500 && bytes_done < bytes_total {
+        return; // 还没到间隔，且任务没完成：这 1.5s 内的中间进度直接丢掉
+    }
+    LAST[slot].store(now_ms, Ordering::Relaxed);
     if let Ok(guard) = app.state::<crate::AppState>().inner_lock() {
         if let Some(lib) = guard.library.as_ref() {
             let _ = crate::db::update_download(

@@ -122,8 +122,15 @@ export function DownloadPanel({ tags, previews = true, parallel = 2, onParallelC
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  /** 输入框里的链接清单：换行/空白分隔，一行一条（1.4.1 批量导入）。 */
+  const urlList = () =>
+    url.split(/\s+/).map((x) => x.trim()).filter((x) => /^https?:\/\//i.test(x));
+
   const doResolve = async () => {
-    if (!url.trim()) return;
+    const list = urlList();
+    if (list.length === 0) return;
+    // 多条链接 = 批量模式：逐条解析 → 勾最高画质 → 直接入队（1.4.1）
+    if (list.length > 1) { void batchDownload(list); return; }
     setResolving(true); setReport(null);
     try {
       const r = await api.resolveLink(url.trim());
@@ -134,6 +141,41 @@ export function DownloadPanel({ tags, previews = true, parallel = 2, onParallelC
       if (!r.note.startsWith("发现")) notify(r.note);
     } catch (e) { notify(String(e)); }
     finally { setResolving(false); }
+  };
+
+  /** 批量导入：逐条解析（解析出的作品 tag/作者/备注照常打包），全部入队后统一开跑。 */
+  const batchDownload = async (list: string[]) => {
+    setResolving(true);
+    const extra = tagText.split(/[，,、;；\s]+/).map((x) => x.trim()).filter(Boolean);
+    notify(`批量导入：共 ${list.length} 条，逐条解析中…`);
+    let ok = 0, dup = 0, failed = 0;
+    for (const page of list) {
+      try {
+        const r = await api.resolveLink(page);
+        const best = pickBestIndex(r.candidates);
+        const c = best >= 0 ? r.candidates[best] : undefined;
+        if (!c) { failed += 1; continue; }
+        const packed = [...(r.tags ?? []), ...extra].filter((t, i, arr) => arr.indexOf(t) === i).join(",");
+        const res = await api.enqueueDownload({
+          url: c.url,
+          page_url: page,
+          title: r.title || c.name,
+          site: r.site || "",
+          author: r.author || "",
+          tags: packed,
+          note: r.note || "",
+        });
+        if (res.duplicate) { dup += 1; continue; }
+        ok += 1;
+      } catch {
+        failed += 1;
+      }
+    }
+    try { await api.startDownloads(); } catch { /* 队列已在跑也没关系 */ }
+    setResolving(false);
+    notify(`批量导入完成：新任务 ${ok} 条${dup ? `，重复跳过 ${dup} 条` : ""}${failed ? `，失败 ${failed} 条` : ""}，队列已开跑`);
+    setUrl(""); clearDraft();
+    await refresh();
   };
 
   const startDownload = async (candidates = report?.candidates ?? []) => {
@@ -188,14 +230,16 @@ export function DownloadPanel({ tags, previews = true, parallel = 2, onParallelC
 
       <div className="panel-card">
         <div className="download-input">
-          <input
+          <textarea
             value={url}
+            rows={2}
             onChange={(e) => setUrl(e.target.value)}
-            onKeyDown={(e) => { if (e.key === "Enter") void doResolve(); }}
-            placeholder="https://example.com/post/123  或媒体直链 .mp4 / .m3u8"
+            onKeyDown={(e) => { if (e.key === "Enter" && e.ctrlKey) { e.preventDefault(); void doResolve(); } }}
+            placeholder={"作品页链接或媒体直链，一次可贴多行批量下载（Ctrl+Enter 解析）\nhttps://example.com/post/123\nhttps://example.com/post/456"}
+            style={{ width: "100%", resize: "vertical", minHeight: 52 }}
           />
           <button className="btn primary" onClick={() => void doResolve()} disabled={resolving || !url.trim()}>
-            <Icon name="link" size={15} />{resolving ? "解析中…" : "解析链接"}
+            <Icon name="link" size={15} />{resolving ? "解析中…" : urlList().length > 1 ? `批量下载 ${urlList().length} 条` : "解析链接"}
           </button>
         </div>
         <div className="field" style={{ marginTop: 12 }}>
