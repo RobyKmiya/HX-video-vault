@@ -31,7 +31,11 @@ pub(crate) fn set_library(state: State<'_, AppState>, app: AppHandle, root: Stri
 pub(crate) fn update_settings(state: State<'_, AppState>, app: AppHandle, settings: Settings) -> Result<(), String> {
     let mut ctx = state.lock()?;
     media::set_tool_paths(settings.ffmpeg_path.as_deref(), settings.ffprobe_path.as_deref());
+    // wallpaper_lock 只归壁纸锁自己的命令管：设置弹窗是整份覆盖保存，旧 draft 里可能没有
+    // 这个字段（serde default = None），不能让它把壁纸锁配置抹掉（1.3.1 修「开关存不上」）。
+    let wallpaper_lock = settings.wallpaper_lock.clone().or_else(|| ctx.settings.wallpaper_lock.clone());
     ctx.settings = settings;
+    ctx.settings.wallpaper_lock = wallpaper_lock;
     write_settings(&app, &ctx.settings)
 }
 
