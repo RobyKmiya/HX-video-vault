@@ -364,19 +364,39 @@ export default function App() {
   }, []);
 
   const bootApp = useCallback(() => {
+    // 20 秒保险丝：后端万一卡死（IPC 请求悬空），绝不让人永远盯着启动屏。
+    let settled = false;
+    const fuse = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      setReady(true); setBooting(false);
+      notify("启动查询超时：后端没有响应，请关掉影匣重新打开");
+    }, 20_000);
     api.settings().then(([s, err, i]) => {
+      if (settled) return;
+      settled = true; window.clearTimeout(fuse);
       setSettings(s); setInfo(i); setStartupError(err); setReady(true);
       if (!i) { setBooting(false); } // 没库直接进欢迎页
-    }).catch((e) => { notify(String(e)); setReady(true); setBooting(false); });
+    }).catch((e) => {
+      if (settled) return;
+      settled = true; window.clearTimeout(fuse);
+      notify(String(e)); setReady(true); setBooting(false);
+    });
   }, [notify]);
 
   useEffect(() => {
     // 壁纸锁：开着就停在锁屏（不读库、不渲染任何内容），解锁后才走启动流程。
-    // 读不到锁配置就当没开锁，不影响进库。
+    // 3 秒兜底：锁配置查询悬空（后端偶发卡 IPC）就当没锁直接进，启动屏绝不被它卡死（1.3.2 修）。
+    let settled = false;
+    const boot = () => { if (!settled) { settled = true; bootApp(); } };
+    const timer = window.setTimeout(boot, 3000);
     api.getWallpaperLock().then((cfg) => {
+      if (settled) return;
+      settled = true; window.clearTimeout(timer);
       if (cfg.enabled) { setLockConfig(cfg); setLocked(true); return; }
       bootApp();
-    }).catch(() => bootApp());
+    }).catch(boot);
+    return () => { settled = true; window.clearTimeout(timer); };
   }, [bootApp]);
 
   const unlock = useCallback(() => {

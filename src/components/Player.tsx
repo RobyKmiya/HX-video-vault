@@ -218,28 +218,38 @@ export function Player({ info, tags, collections, onClose, onNext, onPrev, onCha
     sync();
     const ro = new ResizeObserver(sync);
     ro.observe(el);
-    return () => ro.disconnect();
+    // WebView2 在拖拽缩放/最大化切换时 ResizeObserver 偶发漏发或只给中间态，
+    // 测量值停在旧尺寸上，视频就缩在角落不跟窗口走（1.3.2 修）：窗口 resize 再兜底同步。
+    window.addEventListener("resize", sync);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", sync);
+    };
   }, []);
 
   const frameStyle = useMemo<CSSProperties>(() => {
     const W = viewport.w;
     const H = viewport.h;
-    if (!W || !H) return { width: "100%", height: "100%" };
     const fixed = RATIOS[aspect];
+    // contain/cover/fill 交给浏览器原生布局（width/height 100% + object-fit）：
+    // 窗口怎么缩都跟着走，不依赖 JS 测量——测量在 WebView2 缩放时会拿到中间态，
+    // 之前视频缩在左上角不跟窗口走就是它（1.3.2 修）。JS 像素只留给固定比例与原始尺寸。
+    if (!fixed && aspect !== "origin") {
+      const fit = aspect === "cover" ? "cover" : aspect === "fill" ? "fill" : "contain";
+      return { width: "100%", height: "100%", objectFit: fit };
+    }
+    if (!W || !H) return { width: "100%", height: "100%", objectFit: "contain" };
     if (fixed) {
       let w = W;
       let h = W / fixed;
       if (h > H) { h = H; w = H * fixed; }
       return { width: w, height: h, objectFit: "fill" };
     }
-    if (aspect === "origin") {
-      const vw = info.video.width || 1280;
-      const vh = info.video.height || 720;
-      const scale = Math.min(1, W / vw, H / vh);
-      return { width: vw * scale, height: vh * scale, objectFit: "fill" };
-    }
-    const fit = aspect === "cover" ? "cover" : aspect === "fill" ? "fill" : "contain";
-    return { width: W, height: H, objectFit: fit };
+    // origin：原始尺寸封顶 1:1，窗口再大也不放大
+    const vw = info.video.width || 1280;
+    const vh = info.video.height || 720;
+    const scale = Math.min(1, W / vw, H / vh);
+    return { width: vw * scale, height: vh * scale, objectFit: "fill" };
   }, [aspect, viewport.w, viewport.h, info.video.width, info.video.height]);
 
   const togglePlay = useCallback(() => {
