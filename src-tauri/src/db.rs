@@ -240,7 +240,8 @@ const DOWNLOAD_COLUMNS: &str = "id, url, title, site, state, progress, target_pa
         WHERE v.path = download_tasks.target_path LIMIT 1),
       (SELECT v.contact_sheet FROM videos v
         WHERE v.path = download_tasks.target_path AND v.contact_sheet IS NOT NULL AND v.contact_sheet <> '')
-    ) AS cover, COALESCE(download_tasks.page_url,'') AS page_url";
+    ) AS cover, COALESCE(download_tasks.page_url,'') AS page_url,
+    COALESCE((SELECT v.id FROM videos v WHERE v.path = download_tasks.target_path LIMIT 1), 0) AS video_id";
 
 pub(crate) fn map_download(row: &Row<'_>) -> rusqlite::Result<DownloadTask> {
     Ok(DownloadTask {
@@ -259,6 +260,7 @@ pub(crate) fn map_download(row: &Row<'_>) -> rusqlite::Result<DownloadTask> {
         bytes_total: row.get(12)?,
         cover: row.get(13).unwrap_or_default(),
         page_url: row.get(14).unwrap_or_default(),
+        video_id: row.get(15).unwrap_or(0),
     })
 }
 

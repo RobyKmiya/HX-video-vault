@@ -194,6 +194,9 @@ pub struct DownloadTask {
     /// 作品页原链接：入库时按它直取权威元数据（tag/作者/备注），不再靠标题模糊匹配（1.4.0）
     #[serde(default)]
     pub page_url: String,
+    /// 已入库视频的 id（0 = 还没入库；面板预览用它懒生成中帧）
+    #[serde(default)]
+    pub video_id: i64,
 }
 
 /// 站点解析结果：一个链接里发现的媒体候选

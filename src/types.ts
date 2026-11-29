@@ -197,6 +197,7 @@ export interface DownloadTask {
   bytes_total: number;
   /** 已入库条目的封面路径，空 = 没有 */
   cover?: string;
+  video_id?: number;
 }
 
 export interface MediaCandidate {

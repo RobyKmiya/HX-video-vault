@@ -71,6 +71,28 @@ export function DownloadPanel({ tags, previews = true, parallel = 2, onParallelC
   const [speeds, setSpeeds] = useState<Record<number, number>>({});
   const lastRefreshAt = useRef(0);
 
+  /** 任务预览：自选封面/接触表直读；已入库的走懒生成中帧（与网格同一套，带缓存）。
+   *  没入库的（排队/待标签）还没有视频行，画占位。 */
+  const coverCache = useRef(new Map<number, Promise<string>>());
+  function TaskCover({ cover, videoId }: { cover: string; videoId: number }) {
+    const [src, setSrc] = useState(cover ? convertFileSrc(cover) : "");
+    useEffect(() => {
+      if (cover) { setSrc(convertFileSrc(cover)); return; }
+      if (!videoId) { setSrc(""); return; }
+      let alive = true;
+      let p = coverCache.current.get(videoId);
+      if (!p) {
+        p = api.videoCover(videoId).catch(() => "");
+        coverCache.current.set(videoId, p);
+      }
+      void p.then((u) => { if (alive && u) setSrc(u.startsWith("data:") || u.startsWith("http") ? u : convertFileSrc(u)); });
+      return () => { alive = false; };
+    }, [cover, videoId]);
+    return src
+      ? <img className="task-cover" src={src} alt="" loading="lazy" />
+      : <span className="task-cover placeholder" aria-hidden />;
+  }
+
   useEffect(() => {
     saveDraft({ url, tagText, report });
   }, [url, tagText, report]);
@@ -335,18 +357,20 @@ export function DownloadPanel({ tags, previews = true, parallel = 2, onParallelC
             <button className="btn small" onClick={async () => {
               try { await api.clearDoneDownloads(); await refresh(); } catch (e) { notify(String(e)); }
             }}>清空已完成</button>
-            <button className="btn small" onClick={() => { void api.startDownloads().then(refresh); }}><Icon name="refresh" size={14} />续跑</button>
+            <button className="btn small" onClick={() => {
+              const q = tasks.filter((t) => t.state === "queued").length;
+              const p2 = tasks.filter((t) => t.state === "paused").length;
+              const wt = tasks.filter((t) => t.state === "wait_tag").length;
+              notify(`续跑：唤醒队列（排队 ${q} · 暂停 ${p2} · 待标签 ${wt}）——下载/入库进度会以小弹窗跟进`);
+              void api.startDownloads().then(refresh);
+            }}><Icon name="refresh" size={14} />续跑</button>
           </div>
         </div>
         {tasks.length === 0 ? <p className="muted">还没有下载任务</p> : (
           <div className="task-list">
             {tasks.map((t) => (
               <div className="task-row" key={t.id}>
-                {previews && t.cover ? (
-                  <img className="task-cover" src={convertFileSrc(t.cover)} alt="" loading="lazy" />
-                ) : (
-                  <span className="task-cover placeholder" aria-hidden />
-                )}
+                {previews && <TaskCover cover={t.cover || ""} videoId={t.video_id || 0} />}
                 <span className={`task-state ${t.state}`}>{stateLabel[t.state] || t.state}</span>
                 <div className="task-main">
                   <div className="task-title truncate" title={t.url}>{t.title || t.url}</div>

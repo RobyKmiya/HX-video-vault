@@ -1277,6 +1277,7 @@ pub fn retry_wait_tag(app: AppHandle, _root: PathBuf) {
                     bytes_total: r.get(12)?,
                     cover: String::new(),
                     page_url: r.get(13)?,
+                    video_id: 0,
                 })
             };
             match stmt.query_map([], map) {
