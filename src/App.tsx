@@ -17,6 +17,8 @@ import { MoveDialog } from "./components/MoveDialog";
 import { RenameDialog } from "./components/RenameDialog";
 import { Splitter } from "./components/Splitter";
 import { Toast, type ToastData, type ToastKind } from "./components/Toast";
+import WallpaperLock from "./components/WallpaperLock";
+import type { WallpaperLockConfig } from "./types";
 import { api } from "./api";
 import { prewarmCovers, resetCovers } from "./cover";
 import { formatBytes } from "./format";
@@ -94,6 +96,9 @@ export default function App() {
     theme: "dark", accent: "",
   });
   const [startupError, setStartupError] = useState<string | null>(null);
+  /** 壁纸锁：锁着时停在锁屏，**连库信息都不读**，输对密码才进（画匣同款）。 */
+  const [locked, setLocked] = useState(false);
+  const [lockConfig, setLockConfig] = useState<WallpaperLockConfig | null>(null);
 
   const [view, setView] = useState<ViewKey>("all");
   const [search, setSearch] = useState("");
@@ -358,12 +363,27 @@ export default function App() {
     document.getElementById("boot-static")?.remove();
   }, []);
 
-  useEffect(() => {
+  const bootApp = useCallback(() => {
     api.settings().then(([s, err, i]) => {
       setSettings(s); setInfo(i); setStartupError(err); setReady(true);
       if (!i) { setBooting(false); } // 没库直接进欢迎页
     }).catch((e) => { notify(String(e)); setReady(true); setBooting(false); });
   }, [notify]);
+
+  useEffect(() => {
+    // 壁纸锁：开着就停在锁屏（不读库、不渲染任何内容），解锁后才走启动流程。
+    // 读不到锁配置就当没开锁，不影响进库。
+    api.getWallpaperLock().then((cfg) => {
+      if (cfg.enabled) { setLockConfig(cfg); setLocked(true); return; }
+      bootApp();
+    }).catch(() => bootApp());
+  }, [bootApp]);
+
+  const unlock = useCallback(() => {
+    // 只解锁不清 lockConfig：锁屏壁纸之后还能当背景用，断片不好看。
+    setLocked(false);
+    bootApp();
+  }, [bootApp]);
 
   // 启动屏阶段推进 + 保险丝（后端万一卡死 10 秒强制放行）
   useEffect(() => {
@@ -1111,6 +1131,11 @@ export default function App() {
   const bottomPad = virtualized
     ? Math.max(0, Math.ceil((videoPage.items.length - gridWin.end) / gridMetrics.cols) * gridMetrics.rowH)
     : 0;
+
+  // 锁屏优先：锁着时什么都不加载、不显示。
+  if (locked && lockConfig) {
+    return <WallpaperLock config={lockConfig} onUnlock={unlock} />;
+  }
 
   if (!ready) {
     return <BootSplash stage={0} fading={false} />;

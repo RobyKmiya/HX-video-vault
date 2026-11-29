@@ -948,3 +948,169 @@ body.banding, body.banding * { user-select: none; -webkit-user-select: none; }
 .task-cover { width: 44px; height: 30px; object-fit: cover; border-radius: 5px; flex: 0 0 auto; background: var(--surface-2); }
 .task-cover.placeholder { display: inline-block; border: 1px dashed var(--line); }
 .pause-chip { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #4a3a12; color: #ffc266; }
+
+/* ---------- 壁纸锁（画匣同款，主色换影匣橙） ---------- */
+.wallpaper-lock {
+  position: fixed;
+  inset: 0;
+  z-index: 2000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  /* 没有壁纸时也不能是一片死黑：深靛→近黑的径向渐变，跟主界面同一套暗色语言。 */
+  background-color: #0a0d13;
+  background-image:
+    radial-gradient(120% 90% at 50% 0%, rgba(120, 70, 20, 0.5), transparent 62%),
+    radial-gradient(90% 70% at 50% 108%, rgba(249, 115, 22, 0.12), transparent 60%);
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+}
+.wallpaper-lock-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+.wallpaper-lock-img.is-entering { animation: wp-lock-fade 1.2s ease both; }
+@keyframes wp-lock-fade { from { opacity: 0; } to { opacity: 1; } }
+.wallpaper-lock-shade {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(circle at 50% 45%, rgba(0, 0, 0, 0.22), rgba(0, 0, 0, 0.6));
+}
+.wallpaper-lock-hint {
+  position: absolute;
+  top: 14px;
+  left: 0;
+  right: 0;
+  text-align: center;
+  color: rgba(255, 255, 255, 0.55);
+  font-size: 12.5px;
+  z-index: 1;
+}
+.wallpaper-lock-body {
+  position: relative;
+  z-index: 1;
+  animation: wp-lock-in 0.28s ease;
+}
+.wallpaper-lock-body.is-error { animation: wp-lock-shake 0.38s cubic-bezier(0.36, 0.07, 0.19, 0.97); }
+@keyframes wp-lock-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+@keyframes wp-lock-shake {
+  10%, 90% { transform: translateX(-2px); }
+  20%, 80% { transform: translateX(4px); }
+  30%, 50%, 70% { transform: translateX(-7px); }
+  40%, 60% { transform: translateX(7px); }
+}
+.wallpaper-lock-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  width: min(320px, calc(100vw - 48px));
+  padding: 26px 24px;
+  border-radius: 18px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(18, 20, 26, 0.72);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 30px 80px -30px rgba(0, 0, 0, 0.9);
+  color: #e8e8ee;
+}
+.wallpaper-lock-mark {
+  width: 46px;
+  height: 46px;
+  border-radius: 50%;
+  border: 2px solid #f97316;
+  box-shadow: 0 0 26px rgba(249, 115, 22, 0.45);
+}
+.wallpaper-lock-title { margin: 0; font-size: 18px; letter-spacing: 0.18em; }
+.wallpaper-lock-input {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(0, 0, 0, 0.32);
+  color: #fff;
+  font-size: 14px;
+  text-align: center;
+  outline: none;
+}
+.wallpaper-lock-input:focus {
+  border-color: #f97316;
+  box-shadow: 0 0 0 3px rgba(249, 115, 22, 0.18);
+}
+.wallpaper-lock-card.is-error .wallpaper-lock-input { border-color: #c4362f; }
+.wallpaper-lock-nopass { margin: 0; color: rgba(255, 255, 255, 0.66); font-size: 13px; }
+.wallpaper-lock-enter { min-width: 180px; }
+
+/* 设置页：壁纸列表 + 取景裁剪框 */
+.wallpaper-list { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; width: 100%; }
+.wallpaper-row { display: flex; align-items: center; gap: 6px; }
+.wallpaper-row-main {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  font-size: 12.5px;
+}
+.wallpaper-row.is-selected .wallpaper-row-main {
+  border-color: var(--accent, #f97316);
+  background: rgba(249, 115, 22, 0.12);
+}
+.wallpaper-row-index {
+  flex: 0 0 22px;
+  width: 22px;
+  height: 22px;
+  line-height: 22px;
+  text-align: center;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.08);
+  font-size: 11px;
+}
+.wallpaper-row-name { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wallpaper-item-remove {
+  flex: 0 0 22px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: none;
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+  cursor: pointer;
+  line-height: 1;
+  font-size: 13px;
+}
+.wallpaper-item-remove:hover { background: #c4362f; }
+.wallpaper-crop { margin-top: 10px; width: 100%; }
+.wallpaper-crop-frame {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  overflow: hidden;
+  cursor: grab;
+  touch-action: none;
+  background: #0f1116;
+}
+.wallpaper-crop-frame:active { cursor: grabbing; }
+.wallpaper-crop-frame img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  user-select: none;
+  -webkit-user-drag: none;
+  pointer-events: none;
+}

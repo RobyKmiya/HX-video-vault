@@ -425,3 +425,20 @@ export interface WeExportHistoryItem {
   skipped: number;
   target: string;
 }
+
+/* ---------- 壁纸锁（画匣同款，2026-11-29） ---------- */
+
+/** 壁纸来源：影匣目前只支持 file（本地图片绝对路径）。 */
+export interface WallpaperSource {
+  kind: string;
+  reference: string;
+  crop?: { x: number; y: number } | null;
+}
+
+/** 壁纸锁配置（哈希与盐不下发前端，只有 hasPassword 分支用）。 */
+export interface WallpaperLockConfig {
+  enabled: boolean;
+  hasPassword?: boolean;
+  walls: WallpaperSource[];
+  intervalSecs: number;
+}

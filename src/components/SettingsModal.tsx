@@ -12,6 +12,7 @@ import {
   type GestureAction, type GestureMap, type GestureSlot,
 } from "../gestures";
 import type { Settings } from "../types";
+import WallpaperLockSettings from "./WallpaperLockSettings";
 
 export function SettingsModal({
   settings, setSettings, keymap, setKeymap, gestures, setGestures, onClose, notify,
@@ -223,6 +224,9 @@ export function SettingsModal({
                 </div>
               ))}
             </div>
+          </div>
+          <div className="field keymap-field">
+            <WallpaperLockSettings />
           </div>
           <p className="hint">修改 ffmpeg 路径后需重启影匣生效。影片文件不会被移动或上传。</p>
         </div>

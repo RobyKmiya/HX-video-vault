@@ -3,6 +3,7 @@ import type { CSSProperties, MouseEvent as ReactMouseEvent } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { Icon } from "./Icons";
 import { api } from "../api";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { bustCover } from "../cover";
 import { formatDuration } from "../format";
 import { DetailDrawer } from "./DetailDrawer";
@@ -560,8 +561,24 @@ export function Player({ info, tags, collections, onClose, onNext, onPrev, onCha
     >
       {immersive && (
         <>
-          {/* 无边框之后没有系统标题栏了，顶部留一条拖动热区：拖动挪窗口，双击=最大化/还原（Tauri 内置）。 */}
-          <div className="player-drag-strip" data-tauri-drag-region="" title="拖动窗口" />
+          {/* 无边框之后没有系统标题栏了，顶部留一条拖动热区：拖动挪窗口，双击=最大化/还原。
+              不用 data-tauri-drag-region 属性注入（实测会失效），直接 JS 调 startDragging：
+              单击拖动、双击切最大化，与系统标题栏手感一致（1.3.0 修「沉浸时顶部拖不动」）。 */}
+          <div
+            className="player-drag-strip"
+            title="拖动窗口 · 双击最大化/还原"
+            onMouseDown={(e) => {
+              if (e.button !== 0 || e.detail !== 1) return;
+              void getCurrentWindow().startDragging().catch(() => {});
+            }}
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              const win = getCurrentWindow();
+              void win.isMaximized().then((max) =>
+                max ? win.unmaximize() : win.maximize(),
+              ).catch(() => {});
+            }}
+          />
           {/* 角落还原点：几乎看不见的小圆点，鼠标碰到才明显 —— 沉浸时唯一的退出入口之一。 */}
           <button
             type="button"

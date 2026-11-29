@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import type {
   Collection,
   DownloadRequest,
@@ -31,7 +31,9 @@ import type {
   VideoQuery,
   WatchRecord,
   WatchUpdate,
-  WeExportStatus
+  WeExportStatus,
+  WallpaperLockConfig,
+  WallpaperSource
 } from "./types";
 
 // 后端 ScanOptions 在 types 中无需重复声明，这里补齐
@@ -149,6 +151,18 @@ export const api = {
   setFullscreen: (on: boolean) => invoke<void>("set_fullscreen", { on }),
   /** 老板键第一步：把主窗整个藏起来；恢复靠系统级全局热键 */
   hideMainWindow: () => invoke<void>("hide_main_window"),
+
+  // ---------- 壁纸锁 ----------
+  getWallpaperLock: () => invoke<WallpaperLockConfig>("get_wallpaper_lock"),
+  saveWallpaperLock: (config: WallpaperLockConfig) =>
+    invoke<WallpaperLockConfig>("save_wallpaper_lock", { config }),
+  setWallpaperPassword: (password: string) =>
+    invoke<WallpaperLockConfig>("set_wallpaper_password", { password }),
+  verifyWallpaperPassword: (password: string) =>
+    invoke<boolean>("verify_wallpaper_password", { password }),
+  /** 每张壁纸的本地缓存完整路径（没缓存的项是 null），前端再转 asset:// */
+  wallpaperCacheUrls: (walls: WallpaperSource[]) =>
+    invoke<(string | null)[]>("wallpaper_cache_urls", { walls }),
   /** 老板键呼回键（真值在 Rust 侧：注册过的才算数） */
   getBossRecall: () => invoke<string>("get_boss_recall"),
   /** 改呼回键：Rust 注册成功才落盘，失败会返回错误 */
@@ -176,3 +190,8 @@ export const api = {
   weExportSetConfig: (key: string, value: unknown) =>
     invoke<void>("we_export_set_config", { key, value }),
 };
+
+/** 本地绝对路径 → asset:// URL（壁纸/预览用；路径需在 tauri.assetProtocol 范围内）。 */
+export function assetFileUrl(path: string): string {
+  return convertFileSrc(path);
+}

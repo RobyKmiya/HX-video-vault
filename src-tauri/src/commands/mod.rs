@@ -1,5 +1,6 @@
 //! Tauri 命令按领域拆分；lib.rs 只保留 AppState、启动注册与单实例守卫。
 pub(crate) mod settings;
+pub(crate) mod wallpaper;
 pub(crate) mod browse;
 pub(crate) mod collections;
 pub(crate) mod player;

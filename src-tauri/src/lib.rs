@@ -8,6 +8,7 @@ pub mod models;
 mod mpv;
 pub mod netproxy;
 pub mod player;
+pub mod wallpaper;
 mod proc;
 pub(crate) mod bridge;
 pub(crate) mod commands;
@@ -59,6 +60,9 @@ pub struct Settings {
     /// 下载器并行任务数（1~6）。领取是原子的，改完即时生效（补差额起工人）。
     #[serde(default = "default_download_parallel")]
     pub download_parallel: i64,
+    /// 壁纸锁配置（管理员 2026-11-29，画匣同款）。旧配置文件没有这段时按 None 处理。
+    #[serde(default)]
+    pub wallpaper_lock: Option<crate::wallpaper::WallpaperLock>,
 }
 
 fn default_player_pref() -> String { "auto".into() }
@@ -86,6 +90,7 @@ impl Default for Settings {
             accent: String::new(),
             download_previews: true,
             download_parallel: 2,
+            wallpaper_lock: None,
         }
     }
 }
@@ -180,7 +185,7 @@ fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join("settings.json"))
 }
 
-fn read_settings(app: &AppHandle) -> Settings {
+pub(crate) fn read_settings(app: &AppHandle) -> Settings {
     let Ok(path) = settings_path(app) else {
         return Settings::default();
     };
@@ -315,15 +320,14 @@ mod single_instance {
 pub fn run() {
     // 静默启动：`影匣.exe --silent`（或 --hidden）只起后台（桥/下载/导出守护），
     // 不显示主窗。窗口默认 visible:false，普通启动在 setup 里显式 show。
-    let silent = std::env::args().any(|a| a == "--silent" || a == "--hidden");
+    // --silent 静默启动已废除（管理员 2026-11-29：守护实例一关就没用、还老出 bug 冲突）。
+    // 隐私改由壁纸锁承担：启动窗口照常显示，锁开着时别人看到的只是壁纸。
+    // 传入的 --silent/--hidden 参数直接忽略（保持兼容，行为=普通启动）。
     // 单实例守卫必须在建窗口之前：第二个实例连 Tauri 都不初始化，直接退出。
     #[cfg(windows)]
     {
         if !single_instance::claim() {
-            // 静默启动的第二个实例绝不能把已在跑的窗口叫到前台（那是隐私泄露）
-            if !silent {
-                single_instance::focus_existing();
-            }
+            single_instance::focus_existing();
             std::process::exit(0);
         }
     }
@@ -354,12 +358,11 @@ pub fn run() {
         .setup(move |app| {
             let state = AppState::new(app.handle());
             app.manage(state);
-            // 窗口配置是 visible:false（静默启动不闪一下）；普通启动在这里显式显示
-            if !silent {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                }
+            // 窗口配置是 visible:false；这里无条件显式显示。
+            // 壁纸锁开着时前端会先渲染锁屏（只有壁纸，没有库内容），隐私不靠藏窗口。
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.set_focus();
             }
             // 浏览器油猴脚本用的本地桥（只监听 127.0.0.1，端口占用就静默放弃）
             if let Some(st) = app.try_state::<AppState>() {
@@ -412,6 +415,11 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::settings::app_settings,
+            commands::wallpaper::get_wallpaper_lock,
+            commands::wallpaper::save_wallpaper_lock,
+            commands::wallpaper::set_wallpaper_password,
+            commands::wallpaper::verify_wallpaper_password,
+            commands::wallpaper::wallpaper_cache_urls,
             commands::settings::set_library,
             commands::settings::update_settings,
             commands::settings::pick_directory,
