@@ -655,11 +655,18 @@ pub fn download_one(
         target.extension().and_then(|s| s.to_str()).unwrap_or("bin")
     ));
     let total = content_length(url, referer).unwrap_or(0);
-    if total >= 40 * 1024 * 1024 {
+    let result = if total >= 40 * 1024 * 1024 {
         multi_segment(app, task_id, url, &partial, referer, total)
     } else {
         single_stream(app, task_id, url, target, &partial, referer, total)
+    };
+    // 两条路径统一在这里把 .part 转正：以前只有 single_stream 内部做了，
+    // multi_segment（≥40MB，绝大多数下载）拼完 .part 直接返回 → DB 登记不存在的
+    // xxx.mp4，文件留在 xxx.mp4.part（1.4.6 修，实测 42 条中招）。
+    if result.is_ok() && partial.is_file() && !target.exists() {
+        rename_or_copy(&partial, target)?;
     }
+    result
 }
 
 /// 单流下载（小文件/未知长度）：带断点续传与停滞重试。
@@ -1447,6 +1454,17 @@ fn worker_loop(app: AppHandle, root: PathBuf) {
 
         match download_one(&app, task.id, &task.url, &target, referer) {
             Ok((done, total)) => {
+                // 自愈：历史版本/竞态可能留下完整 .part 没转正——入库前补一次 rename，
+                // 绝不让 DB 登记不存在的文件（1.4.6）
+                if !target.exists() {
+                    let legacy = target.with_file_name(format!(
+                        "{}.part",
+                        target.file_name().unwrap_or_default().to_string_lossy()
+                    ));
+                    if legacy.is_file() {
+                        let _ = rename_or_copy(&legacy, &target);
+                    }
+                }
                 // 后端闭环：下载落盘后立刻入库并按库的导入规则归档
                 let rec = crate::media::record_for_file(&target);
                 let st = app.state::<crate::AppState>().clone();
