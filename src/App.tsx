@@ -1135,7 +1135,7 @@ export default function App() {
   // 「最近入库」首屏后台预热：错开 180ms 串行抽帧，不让新片卡在占位图上
   useEffect(() => {
     if (!ready || !info || view !== "latest") return;
-    const ids = videoPage.items.slice(0, 24).filter((v) => !v.cover).map((v) => v.id);
+    const ids = videoPage.items.slice(0, 48).filter((v) => !v.cover).map((v) => v.id);
     if (!ids.length) return;
     const t = window.setTimeout(() => { void prewarmCovers(ids); }, 1200);
     return () => window.clearTimeout(t);

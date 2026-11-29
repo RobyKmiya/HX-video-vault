@@ -548,7 +548,7 @@ body.is-splitting * { cursor: col-resize !important; }
 .player-pop {
   position: absolute; bottom: 48px; left: 50%; transform: translateX(-50%);
   min-width: 236px; background: #171b24; border: 1px solid rgba(255,255,255,.12);
-  border-radius: 12px; padding: 8px; box-shadow: 0 18px 40px rgba(0,0,0,.45); z-index: 5;
+  border-radius: 12px; padding: 8px; box-shadow: 0 18px 40px rgba(0,0,0,.45); z-index: 12;
 }
 .player-pop-title { font-size: 11px; color: #8b95a7; padding: 6px 10px 8px; letter-spacing: .06em; }
 .player-pop-item { display: flex; justify-content: space-between; gap: 12px; width: 100%; background: none; border: 0; color: #dbe2ee; font-size: 12.5px; padding: 8px 10px; border-radius: 8px; text-align: left; }

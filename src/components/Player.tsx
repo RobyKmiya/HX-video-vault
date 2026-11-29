@@ -80,10 +80,21 @@ function loadPrefs(): PlayerPrefs {
     const raw = localStorage.getItem(PREFS_KEY);
     if (!raw) return fallback;
     const parsed = JSON.parse(raw) as Partial<PlayerPrefs>;
+    // 一次性迁移（管理员 2026-11-29）：历史偏好被存成「填充」，竖屏视频整段被裁/变形，
+    // 且看着像「比例改不动」。只迁移这一次，之后用户主动选填充/覆盖仍然有效。
+    const MIGRATED_KEY = "video-vault.player.aspect-migrated-1";
+    let storedAspect: AspectKey = ASPECTS.some((a) => a.key === parsed.aspect)
+      ? (parsed.aspect as AspectKey)
+      : "contain";
+    if (!localStorage.getItem(MIGRATED_KEY)) {
+      if (storedAspect === "fill") storedAspect = "contain";
+      localStorage.setItem(MIGRATED_KEY, "1");
+      localStorage.setItem(PREFS_KEY, JSON.stringify({ ...parsed, aspect: storedAspect }));
+    }
     return {
       autoNext: parsed.autoNext ?? fallback.autoNext,
       speed: SPEEDS.includes(parsed.speed ?? 1) ? (parsed.speed as number) : 1,
-      aspect: ASPECTS.some((a) => a.key === parsed.aspect) ? (parsed.aspect as AspectKey) : "contain",
+      aspect: storedAspect,
       autoHide: parsed.autoHide ?? fallback.autoHide,
       loopOne: parsed.loopOne ?? fallback.loopOne,
       wheelVolume: parsed.wheelVolume ?? fallback.wheelVolume,
