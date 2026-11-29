@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { Icon } from "./Icons";
 import { api } from "../api";
@@ -69,6 +69,7 @@ export function DownloadPanel({ tags, previews = true, parallel = 2, onParallelC
   const [tasks, setTasks] = useState<DownloadTask[]>([]);
   const [tagText, setTagText] = useState(draft.tagText);
   const [speeds, setSpeeds] = useState<Record<number, number>>({});
+  const lastRefreshAt = useRef(0);
 
   useEffect(() => {
     saveDraft({ url, tagText, report });
@@ -107,7 +108,14 @@ export function DownloadPanel({ tags, previews = true, parallel = 2, onParallelC
             void api.scan({ root: "", recursive: true }).then(onImported).catch(() => {});
           }
         }
-        void refresh();
+        // 进度事件**不要**逐条全量 refresh（每条都拉全表会把面板刷死，1.4.3 修）：
+        // 2 秒合一次；完成/失败等关键态在上面已经即时处理。
+        if (!p.state || p.state === "running") {
+          if (Date.now() - lastRefreshAt.current > 2000) {
+            lastRefreshAt.current = Date.now();
+            void refresh();
+          }
+        }
       });
     }).then((fn) => { if (cancelled) fn(); else unlisten = fn; }).catch(() => {});
     // 联网恢复后自动续跑：监听 online 事件 + 定时检查

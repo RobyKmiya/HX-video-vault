@@ -796,23 +796,29 @@ fn report_progress(
     speed: i64,
 ) {
     use std::collections::HashMap;
-    use std::sync::atomic::AtomicU64;
-    // task_id -> (上次发射的 unix_ms)。用原子 u64 对数组下标取模即可，免锁表。
-    static LAST: [AtomicU64; 64] = {
-        #[allow(clippy::declare_interior_mutable_const)]
-        const Z: AtomicU64 = AtomicU64::new(0);
-        [Z; 64]
-    };
-    let slot = (task_id as usize) % 64;
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let last = LAST[slot].load(Ordering::Relaxed);
-    if now_ms.saturating_sub(last) < 1500 && bytes_done < bytes_total {
-        return; // 还没到间隔，且任务没完成：这 1.5s 内的中间进度直接丢掉
+    use std::sync::Mutex;
+    use std::time::Instant;
+    // task_id -> 上次发射时刻。**按任务精确计时**——不能用数组取模（不同任务撞槽位
+    // 会互相顶掉发射，正在下载的那条总量/速率就全空了，1.4.3 修）。
+    static LAST: std::sync::OnceLock<Mutex<HashMap<i64, Instant>>> = std::sync::OnceLock::new();
+    let map = LAST.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    {
+        let mut m = match map.lock() {
+            Ok(m) => m,
+            Err(_) => return,
+        };
+        if now.duration_since(*m.get(&task_id).unwrap_or(&now)).as_millis() < 1500
+            && bytes_done < bytes_total
+        {
+            return; // 间隔没到且任务未完成：中间进度直接丢掉
+        }
+        m.insert(task_id, now);
+        // 防膨胀：只留最近在跑的（表不会大，顺手清一下过期项）
+        if m.len() > 256 {
+            m.retain(|_, t| now.duration_since(*t).as_secs() < 3600);
+        }
     }
-    LAST[slot].store(now_ms, Ordering::Relaxed);
     if let Ok(guard) = app.state::<crate::AppState>().inner_lock() {
         if let Some(lib) = guard.library.as_ref() {
             let _ = crate::db::update_download(
