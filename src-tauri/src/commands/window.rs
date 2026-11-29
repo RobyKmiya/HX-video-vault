@@ -8,9 +8,25 @@ use super::prelude::*;
 ///
 /// 画匣的沉浸阅读同款：整个播放会话期间窗口零调整，切换只在进入/退出时发生，
 /// 不跟着界面里的开关来回抖。
+/// 同步 tao 内部 VISIBLE 标志与系统实际可见性。
+///
+/// 窗口可能被**裸 Win32** 显示过（单实例 `focus_existing` 的 `ShowWindow(SW_RESTORE)`），
+/// 这时 tao 内部 VISIBLE 标志还是 false；后续任何窗口标志变动（切边框/全屏）都会走进
+/// tao `apply_diff` 的 `if !new.contains(VISIBLE) { ShowWindow(SW_HIDE) }` 分支——
+/// **窗口被顺手整个藏掉**，表现为「双击视频影匣直接消失」（1.2.20 修的根因）。
+///
+/// `is_visible()` 查的是系统真值（IsWindowVisible），show() 已可见时 apply_diff 零差异直接返回。
+/// 反向（系统说不可见）绝不动：`--silent` 后台实例不能为切边框把窗口弹出来（隐私要求）。
+fn sync_visible_flag(win: &tauri::WebviewWindow) {
+    if win.is_visible().unwrap_or(false) {
+        let _ = win.show();
+    }
+}
+
 #[tauri::command]
 pub(crate) fn set_immersive(app: AppHandle, on: bool) -> Result<(), String> {
     let win = app.get_webview_window("main").ok_or("找不到主窗口")?;
+    sync_visible_flag(&win);
     let maximized = win.is_maximized().unwrap_or(false);
     if maximized {
         let _ = win.unmaximize();
@@ -28,6 +44,7 @@ pub(crate) fn set_immersive(app: AppHandle, on: bool) -> Result<(), String> {
 #[tauri::command]
 pub(crate) fn set_fullscreen(app: AppHandle, on: bool) -> Result<(), String> {
     let win = app.get_webview_window("main").ok_or("找不到主窗口")?;
+    sync_visible_flag(&win);
     win.set_fullscreen(on)
         .map_err(|e| format!("切换全屏失败：{e}"))?;
     Ok(())

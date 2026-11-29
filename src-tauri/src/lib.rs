@@ -254,8 +254,17 @@ mod single_instance {
         }
     }
 
-    /// 把已在跑的影匣窗口叫到前台：用户连点的预期是「还是那一个窗口」。
+    /// 让已运行的实例把主窗显示出来（用户连点的预期是「还是那一个窗口」）。
+    ///
+    /// 优先走本机桥 `POST /window {action:"show"}`：那是 tauri 的 show()，会同步 tao 内部
+    /// VISIBLE 标志；裸 Win32 `ShowWindow` 只改系统状态、tao 不知道——之后一切窗口标志
+    /// 变动（切边框/全屏）都会被 tao `apply_diff` 用 `SW_HIDE` 把窗口藏掉
+    /// （1.2.20 前的「双击视频影匣消失」就是这么来的）。桥不在（没起/端口被占）才退裸 Win32。
     pub fn focus_existing() -> bool {
+        if bridge_show_window() {
+            bring_foreground();
+            return true;
+        }
         let title = wide("影匣 · 本地视频库");
         unsafe {
             let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
@@ -265,6 +274,39 @@ mod single_instance {
             ShowWindow(hwnd, SW_RESTORE);
             SetForegroundWindow(hwnd);
             true
+        }
+    }
+
+    /// 通过本机桥让已运行实例用 tauri 路径显示主窗。返回桥是否成功显示。
+    fn bridge_show_window() -> bool {
+        use std::io::{Read, Write};
+        let body = r#"{"action":"show"}"#;
+        let req = format!(
+            "POST /window HTTP/1.1\r\nHost: 127.0.0.1:17890\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let ok = (|| -> std::io::Result<bool> {
+            let mut s = std::net::TcpStream::connect("127.0.0.1:17890")?;
+            s.set_read_timeout(Some(std::time::Duration::from_millis(800)))?;
+            s.set_write_timeout(Some(std::time::Duration::from_millis(800)))?;
+            s.write_all(req.as_bytes())?;
+            let mut resp = String::new();
+            s.read_to_string(&mut resp)?;
+            // 桥回 {"ok":true,"visible":true} 才算数
+            Ok(resp.contains("\"ok\":true") && resp.contains("\"visible\":true"))
+        })();
+        ok.unwrap_or(false)
+    }
+
+    /// 尽力把已运行的窗口拉到前台（系统前台锁可能拒绝，失败就只显示不抢焦点）。
+    fn bring_foreground() {
+        let title = wide("影匣 · 本地视频库");
+        unsafe {
+            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+            if !hwnd.is_null() {
+                SetForegroundWindow(hwnd);
+            }
         }
     }
 }
