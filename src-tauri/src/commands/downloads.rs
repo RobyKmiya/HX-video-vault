@@ -26,7 +26,7 @@ pub(crate) fn add_download(
     tags: String,
 ) -> Result<i64, String> {
     let ctx = state.lock()?;
-    db::create_download(&library(&ctx)?.conn, &url, &title, &site, &target_path, &tags)
+    db::create_download(&library(&ctx)?.conn, &url, &title, &site, &target_path, &tags, "")
 }
 
 /// 下载请求：媒体直链 + 作品页信息（作品页用来登记 hook：原链接/作者/备注/标签）。
@@ -119,9 +119,11 @@ pub(crate) fn enqueue_download(
                 &req.note,
             );
         }
-        let id = db::create_download(&lib.conn, &req.url, &req.title, &req.site, "", &req.tags)?;
+        let id = db::create_download(&lib.conn, &req.url, &req.title, &req.site, "", &req.tags, &req.page_url)?;
         (id, "已加入下载队列，完成后自动入库打标".to_string())
     };
+    // 有文件没标签的旧任务，可能在这次入队时一并补上了元数据：顺手清一遍
+    downloader::retry_wait_tag(app.clone(), root.clone());
     downloader::run_queue(app, root, 50);
     Ok(EnqueueResult { id, duplicate: false, message })
 }
@@ -163,6 +165,8 @@ pub(crate) fn start_downloads(state: State<'_, AppState>, app: AppHandle) -> Res
             let _ = db::requeue_paused(&lib.conn);
         }
     }
+    // 续跑同样带动 wait_tag 补入库（「续跑」按钮就是人工触发的重试）
+    downloader::retry_wait_tag(app.clone(), root.clone());
     downloader::run_queue(app, root, 50);
     Ok(1)
 }

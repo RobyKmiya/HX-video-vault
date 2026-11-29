@@ -24,6 +24,7 @@ pub fn create_download(
     site: &str,
     target_path: &str,
     tags: &str,
+    page_url: &str,
 ) -> Result<i64, String> {
     // 同一 URL 只留一条任务：重复贴同一链接不该在队列里堆成一串。
     // 已完成的任务再贴一次＝要求重下，把它重置回排队，而不是新建一行。
@@ -39,22 +40,24 @@ pub fn create_download(
         if state == "done" {
             conn.execute(
                 "UPDATE download_tasks SET state='queued', progress=0, error='', bytes_done=0,
-                    title=?2, site=?3, tags=?4, updated_at=?5 WHERE id=?1",
-                params![id, title, site, tags, now_secs()],
+                    title=?2, site=?3, tags=?4, page_url=CASE WHEN ?6<>'' THEN ?6 ELSE page_url END,
+                    updated_at=?5 WHERE id=?1",
+                params![id, title, site, tags, now_secs(), page_url],
             )
             .map_err(|e| e.to_string())?;
         } else {
             conn.execute(
-                "UPDATE download_tasks SET title=?2, site=?3, tags=?4, updated_at=?5 WHERE id=?1",
-                params![id, title, site, tags, now_secs()],
+                "UPDATE download_tasks SET title=?2, site=?3, tags=?4,
+                    page_url=CASE WHEN ?6<>'' THEN ?6 ELSE page_url END, updated_at=?5 WHERE id=?1",
+                params![id, title, site, tags, now_secs(), page_url],
             )
             .map_err(|e| e.to_string())?;
         }
         return Ok(id);
     }
     conn.execute(
-        "INSERT INTO download_tasks (url, title, site, state, target_path, tags, created_at, updated_at) VALUES (?1,?2,?3,'queued',?4,?5,?6,?6)",
-        params![url, title, site, target_path, tags, now_secs()],
+        "INSERT INTO download_tasks (url, title, site, state, target_path, tags, page_url, created_at, updated_at) VALUES (?1,?2,?3,'queued',?4,?5,?7,?6,?6)",
+        params![url, title, site, target_path, tags, now_secs(), page_url],
     )
     .map_err(|e| e.to_string())?;
     conn.query_row("SELECT last_insert_rowid()", [], |r| r.get(0)).map_err(|e| e.to_string())

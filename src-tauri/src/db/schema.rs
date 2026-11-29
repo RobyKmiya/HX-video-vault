@@ -263,6 +263,7 @@ CREATE TABLE IF NOT EXISTS download_tasks (
             ("updated_at", "ALTER TABLE download_tasks ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0"),
             ("bytes_done", "ALTER TABLE download_tasks ADD COLUMN bytes_done INTEGER NOT NULL DEFAULT 0"),
             ("bytes_total", "ALTER TABLE download_tasks ADD COLUMN bytes_total INTEGER NOT NULL DEFAULT 0"),
+            ("page_url", "ALTER TABLE download_tasks ADD COLUMN page_url TEXT NOT NULL DEFAULT ''"),
         ] {
             if !cols.iter().any(|c| c == name) {
                 conn.execute_batch(ddl).map_err(|e| e.to_string())?;

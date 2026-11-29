@@ -191,6 +191,9 @@ pub struct DownloadTask {
     /// 已入库条目的封面路径（自选封面/接触表），空 = 还没有
     #[serde(default)]
     pub cover: String,
+    /// 作品页原链接：入库时按它直取权威元数据（tag/作者/备注），不再靠标题模糊匹配（1.4.0）
+    #[serde(default)]
+    pub page_url: String,
 }
 
 /// 站点解析结果：一个链接里发现的媒体候选

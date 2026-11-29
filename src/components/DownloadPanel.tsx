@@ -115,7 +115,7 @@ export function DownloadPanel({ tags, previews = true, parallel = 2, onParallelC
     window.addEventListener("online", onOnline);
     const timer = window.setInterval(() => {
       void api.downloads().then((list) => {
-        if (list.some((t) => t.state === "paused" || t.state === "queued")) onOnline();
+        if (list.some((t) => t.state === "paused" || t.state === "queued" || t.state === "wait_tag")) onOnline();
       }).catch(() => {});
     }, 30000);
     return () => { cancelled = true; unlisten?.(); window.removeEventListener("online", onOnline); window.clearInterval(timer); };
@@ -176,7 +176,7 @@ export function DownloadPanel({ tags, previews = true, parallel = 2, onParallelC
   const totalSpeed = Object.values(speeds).reduce((a, b) => a + b, 0);
 
   const stateLabel: Record<string, string> = {
-    queued: "排队中", running: "下载中", paused: "已暂停", done: "已完成", failed: "失败", canceled: "已取消",
+    queued: "排队中", running: "下载中", paused: "已暂停", done: "已完成", failed: "失败", canceled: "已取消", wait_tag: "待标签",
   };
 
   return (

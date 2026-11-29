@@ -149,7 +149,7 @@ fn handle(mut stream: TcpStream, state: &AppState) -> std::io::Result<()> {
                                                     &lib.conn, &hook_url, &hook_title, &author, &site, &tags_joined, &note,
                                                 );
                                             }
-                                            let id = crate::db::create_download(&lib.conn, &best_url, &t, &site, "", &tags)?;
+                                            let id = crate::db::create_download(&lib.conn, &best_url, &t, &site, "", &tags, &hook_url)?;
                                             Ok((id, true))
                                         });
                                         if let Ok((_, should_run)) = queued {
@@ -190,17 +190,27 @@ fn handle(mut stream: TcpStream, state: &AppState) -> std::io::Result<()> {
                     match crate::with_library(state, |lib| {
                         crate::db::submit_hook(&lib.conn, &url, &title, &author, &site, &tags, &note)
                     }) {
-                        Ok((id, dup)) => (
-                            200,
-                            format!(
-                                r#"{{"ok":true,"id":{},"duplicate":{}}}"#,
-                                id,
-                                match dup {
-                                    Some(v) => v.to_string(),
-                                    None => "null".into(),
+                        Ok((id, dup)) => {
+                            // hook 一到就试着补入库：wait_tag（有文件没标签）的任务可能等的就是它
+                            if let Some(app) = APP.get().cloned() {
+                                if let Ok(root) = state.library_path() {
+                                    std::thread::spawn(move || {
+                                        crate::downloader::retry_wait_tag(app, root)
+                                    });
                                 }
-                            ),
-                        ),
+                            }
+                            (
+                                200,
+                                format!(
+                                    r#"{{"ok":true,"id":{},"duplicate":{}}}"#,
+                                    id,
+                                    match dup {
+                                        Some(v) => v.to_string(),
+                                        None => "null".into(),
+                                    }
+                                ),
+                            )
+                        }
                         Err(e) => (500, format!(r#"{{"ok":false,"error":{}}}"#, json_str(&e))),
                     }
                 }

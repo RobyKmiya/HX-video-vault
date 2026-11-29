@@ -1077,6 +1077,61 @@ pub struct IngestOutcome {
     pub hooks_applied: usize,
 }
 
+/// 下载任务的权威网页元数据：任务行 + web_hooks 按原链接直取（1.4.0 起）。
+#[derive(Debug, Clone, Default)]
+pub struct DownloadMeta {
+    pub page_url: String,
+    pub author: String,
+    pub note: String,
+    pub tags: String,
+}
+
+/// 汇总一条任务的元数据：任务行自带 tags/page_url 为准，web_hooks 按原链接补作者/备注；
+/// 老任务没存作品页时按标题精确补一次（取最新一条 hook）。
+fn task_meta(conn: &rusqlite::Connection, task: &crate::models::DownloadTask) -> DownloadMeta {
+    let mut page_url = task.page_url.clone();
+    let mut tags = task.tags.clone();
+    let mut author = String::new();
+    let mut note = String::new();
+    if page_url.is_empty() && !task.title.trim().is_empty() {
+        let row: Option<(String, String, String, String)> = conn
+            .query_row(
+                "SELECT url, COALESCE(author,''), COALESCE(note,''), COALESCE(tags,'') FROM web_hooks WHERE title=?1 ORDER BY id DESC LIMIT 1",
+                rusqlite::params![task.title],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .ok();
+        if let Some((u, a, n, tg)) = row {
+            page_url = u;
+            author = a;
+            note = n;
+            tags = merge_tag_text(&[tags], &tg);
+        }
+    }
+    if !page_url.is_empty() {
+        let hook: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT COALESCE(author,''), COALESCE(note,''), COALESCE(tags,'') FROM web_hooks WHERE url=?1",
+                rusqlite::params![page_url],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+            )
+            .ok();
+        if let Some((a, n, tg)) = hook {
+            if !a.is_empty() { author = a; }
+            if !n.is_empty() { note = n; }
+            tags = merge_tag_text(&[tags], &tg);
+        }
+    }
+    DownloadMeta { page_url, author, note, tags }
+}
+
 /// 把刚落盘的文件收进影匣：登记 → 挂网页元数据 → 按导入顺序装箱进编号夹。
 ///
 /// 刻意复用扫描/启动整理同一套函数（upsert_video / organize_numbered），
@@ -1085,6 +1140,7 @@ pub struct IngestOutcome {
 pub fn ingest_downloaded(
     lib: &crate::db::LibraryContext,
     rec: &crate::db::VideoRecord,
+    meta: &DownloadMeta,
 ) -> Result<IngestOutcome, String> {
     crate::db::upsert_video(&lib.conn, rec)?;
     let video_id: i64 = lib
@@ -1095,7 +1151,30 @@ pub fn ingest_downloaded(
             |r| r.get(0),
         )
         .map_err(|e| format!("入库后找不到条目：{e}"))?;
-    // 网页元数据（原链接/作者/备注/标签）跟着 hook 一起挂上；失败不影响入库
+    // 权威元数据**直接落行**：tag 原文/原链接/作者/备注都来自任务与作品页 hook 的精确
+    // 匹配（按 page_url），不再走「文件名模糊匹配」——那条链路一断就是无标签条目，
+    // 还会把 A 作品的作者挂到 B 作品上（1.3.x 的 Sparkle 出处挂错就是这么来的）。
+    let merged_tags = merge_tag_text(&[], &meta.tags);
+    let site_host = meta
+        .page_url
+        .split("://")
+        .nth(1)
+        .and_then(|rest| rest.split(['/', '?']).next())
+        .unwrap_or("")
+        .to_string();
+    let _ = lib.conn.execute(
+        "UPDATE videos SET tag_text=?2, source_url=?3, source_author=?4,
+            note=CASE WHEN ?5<>'' THEN ?5 ELSE note END, source_site=?6 WHERE id=?1",
+        rusqlite::params![video_id, merged_tags, meta.page_url, meta.author, meta.note, site_host],
+    );
+    // 挂完就把对应 hook 标成已应用，防止它以后再按标题飘到别的文件上
+    if !meta.page_url.is_empty() {
+        let _ = lib.conn.execute(
+            "UPDATE web_hooks SET applied_video_id=?2 WHERE url=?1 AND applied_video_id=0",
+            rusqlite::params![meta.page_url, video_id],
+        );
+    }
+    // 其它来源的 hook（浏览器另外登记的）照常应用；失败不影响入库
     let hooks_applied = crate::db::apply_pending_hooks(&lib.conn).unwrap_or(0);
     // downloads/ 里的散落文件按导入顺序收进 1..N 号夹，与「扫描/启动整理」同一规则。
     // 整理失败（同名冲突等）**不要**让整个入库报错：文件已落盘、行已建，
@@ -1114,6 +1193,84 @@ pub fn ingest_downloaded(
         )
         .map_err(|e| e.to_string())?;
     Ok(IngestOutcome { video_id, file_name, path, folder_no, slot_no, hooks_applied })
+}
+
+/// 补入库：`wait_tag` 任务在元数据到位后自动入库打标。
+/// 触发点：浏览器 hook 到达（bridge）/ 手动入队 / 「续跑」/ 启动。
+pub fn retry_wait_tag(app: AppHandle, _root: PathBuf) {
+    std::thread::spawn(move || {
+        let st = app.state::<crate::AppState>().clone();
+        let Ok(guard) = st.inner_lock() else { return };
+        let Some(lib) = guard.library.as_ref() else { return };
+        let rows: Vec<crate::models::DownloadTask> = {
+            let mut stmt = match lib.conn.prepare(
+                "SELECT id, url, title, site, state, progress, target_path, tags, created_at, updated_at, error, bytes_done, bytes_total, COALESCE(page_url,'') FROM download_tasks WHERE state='wait_tag' ORDER BY id ASC",
+            ) {
+                Ok(stmt) => stmt,
+                Err(_) => return,
+            };
+            let map = |r: &rusqlite::Row<'_>| -> rusqlite::Result<crate::models::DownloadTask> {
+                Ok(crate::models::DownloadTask {
+                    id: r.get(0)?,
+                    url: r.get(1)?,
+                    title: r.get(2)?,
+                    site: r.get(3)?,
+                    state: r.get(4)?,
+                    progress: r.get(5)?,
+                    target_path: r.get(6)?,
+                    tags: r.get(7)?,
+                    created_at: r.get(8)?,
+                    updated_at: r.get(9)?,
+                    error: r.get(10)?,
+                    bytes_done: r.get(11)?,
+                    bytes_total: r.get(12)?,
+                    cover: String::new(),
+                    page_url: r.get(13)?,
+                })
+            };
+            match stmt.query_map([], map) {
+                Ok(rows) => rows.filter_map(Result::ok).collect(),
+                Err(_) => return,
+            }
+        };
+        for task in rows {
+            let meta = task_meta(&lib.conn, &task);
+            if meta.tags.trim().is_empty() {
+                continue; // 元数据还没到位，留着等下一次触发
+            }
+            let target = PathBuf::from(&task.target_path);
+            if task.target_path.is_empty() || !target.exists() {
+                let _ = crate::db::update_download(
+                    &lib.conn, task.id, "failed", 1.0, "补入库失败：下载文件不见了",
+                    task.bytes_done, task.bytes_total, None,
+                );
+                continue;
+            }
+            let rec = crate::media::record_for_file(&target);
+            match ingest_downloaded(lib, &rec, &meta) {
+                Ok(out) => {
+                    let _ = crate::db::update_download(
+                        &lib.conn, task.id, "done", 1.0, "", task.bytes_done, task.bytes_total,
+                        Some(&out.path),
+                    );
+                    let _ = app.emit(
+                        "download-progress",
+                        serde_json::json!({
+                            "id": task.id, "state": "done", "ingested": true,
+                            "videoId": out.video_id, "folderNo": out.folder_no,
+                            "slotNo": out.slot_no, "file": out.file_name, "path": out.path,
+                        }),
+                    );
+                }
+                Err(e) => {
+                    let _ = crate::db::update_download(
+                        &lib.conn, task.id, "failed", 1.0, &format!("补入库失败：{e}"),
+                        task.bytes_done, task.bytes_total, Some(&task.target_path),
+                    );
+                }
+            }
+        }
+    });
 }
 
 /// 后台任务循环：启动时与网络恢复时调用，把 queued 任务逐个跑完。
@@ -1243,7 +1400,22 @@ fn worker_loop(app: AppHandle, root: PathBuf) {
                 let st = app.state::<crate::AppState>().clone();
                 let Ok(guard) = st.inner_lock() else { return };
                 if let Some(lib) = guard.library.as_ref() {
-                    match ingest_downloaded(lib, &rec) {
+                    // 铁律（管理员 2026-11-29）：**没拿到 tag 不准入库**——防止重复下载
+                    // 和无法检索。文件留在 downloads/，任务转 wait_tag；hook 到位后自动补入库。
+                    let meta = task_meta(&lib.conn, &task);
+                    if meta.tags.trim().is_empty() {
+                        let _ = crate::db::update_download(
+                            &lib.conn, task.id, "wait_tag", 1.0,
+                            "未获取到标签：等浏览器登记元数据后自动入库（或点「续跑」重试）",
+                            done, total, Some(&target.to_string_lossy()),
+                        );
+                        let _ = app.emit(
+                            "download-progress",
+                            serde_json::json!({"id": task.id, "state": "wait_tag"}),
+                        );
+                        continue;
+                    }
+                    match ingest_downloaded(lib, &rec, &meta) {
                         Ok(out) => {
                             let _ = crate::db::update_download(
                                 &lib.conn, task.id, "done", 1.0, "", done, total, Some(&out.path),
@@ -1257,23 +1429,18 @@ fn worker_loop(app: AppHandle, root: PathBuf) {
                                     "file": out.file_name, "path": out.path,
                                 }),
                             );
-                            if out.hooks_applied == 0 {
-                                eprintln!(
-                                    "[downloader] 任务 {} 入库后没有 hook 挂上（标题匹配失败或元数据未登记）",
-                                    task.id
-                                );
-                            }
                         }
                         Err(e) => {
                             eprintln!("[downloader] 任务 {} 入库失败：{e}", task.id);
+                            // 入库失败不再标 done（文件会变成没人管的孤儿），转 failed 让人看得见
                             let _ = crate::db::update_download(
-                                &lib.conn, task.id, "done", 1.0, "", done, total,
-                                Some(&target.to_string_lossy()),
+                                &lib.conn, task.id, "failed", 1.0, &format!("入库失败：{e}"),
+                                done, total, Some(&target.to_string_lossy()),
                             );
                             let _ = app.emit(
                                 "download-progress",
                                 serde_json::json!({
-                                    "id": task.id, "state": "done", "ingested": false,
+                                    "id": task.id, "state": "failed", "ingested": false,
                                     "error": e, "path": target.to_string_lossy(),
                                 }),
                             );

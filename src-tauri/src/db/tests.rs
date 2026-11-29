@@ -212,7 +212,7 @@
     #[test]
     fn download_task_crud_and_requeue() {
         let (root, ctx) = temp_lib();
-        let id = create_download(&ctx.conn, "https://x/a.mp4", "a.mp4", "x.com", "/tmp/a.mp4", "标签A").unwrap();
+        let id = create_download(&ctx.conn, "https://x/a.mp4", "a.mp4", "x.com", "/tmp/a.mp4", "标签A", "https://x/watch/a").unwrap();
         let t = get_download(&ctx.conn, id).unwrap();
         assert_eq!(t.state, "queued");
         assert_eq!(t.tags, "标签A");

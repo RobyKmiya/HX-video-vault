@@ -368,6 +368,16 @@ pub fn run() {
             if let Some(st) = app.try_state::<AppState>() {
                 crate::bridge::spawn(app.handle().clone(), st.inner().clone());
             }
+            // 启动时补一遍 wait_tag 入库：上次退出时元数据还没到位的任务，这次开机挂上
+            {
+                let handle = app.handle().clone();
+                let root = handle.state::<AppState>().library_path().unwrap_or_default();
+                if !root.is_empty() {
+                    std::thread::spawn(move || {
+                        crate::downloader::retry_wait_tag(handle, std::path::PathBuf::from(root))
+                    });
+                }
+            }
             // 壁纸导出助手：影匣作为唯一守护拉起并盯住它（死了自动重启）
             crate::we_export::start();
             // 启动后后台整理一次：浏览器常把新视频直接下到库根/老夹里，收进编号夹再浏览不容易卡。
